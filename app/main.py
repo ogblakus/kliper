@@ -445,7 +445,14 @@ def score_window(sents, a, b, words, lang, loud, hop, heat, dur_total, rate=None
     if len(lz): lv = float(np.percentile(lz, 90)); sc += max(-1, min(lv, 2)) * 0.6; why.append(f"loud={lv:.1f}")
     if heat:
         hv = [x["value"] for x in heat if x["end_time"] > s and x["start_time"] < e]
-        if hv: m = float(np.mean(hv)); sc += m * 6; why.append(f"heat={m:.2f}")
+        if hv:
+            # Replay heat used to add up to +6, and every kept clip sits in a hot
+            # region, so the 1–10 map clamped them all to 10. Keep a small nudge
+            # above this video's own typical level.
+            local = float(np.mean(hv))
+            base = float(np.median([x["value"] for x in heat]))
+            sc += float(max(-0.8, min((local - base) * 2.5, 1.5)))
+            why.append(f"heat={local:.2f}")
     sc += -abs(D - 38) / 40  # prefer ~30-45s
     if s < 8: sc -= 0.5  # intro (opening seconds)
     return sc, why
@@ -485,8 +492,46 @@ def apply_edits(words, edits):
     return out
 
 def clip_rating(sc):
-    """Raw heuristic sum -> integer 1–10 (5 is a neutral clip)."""
-    return int(max(1, min(10, round(5 + 0.6 * sc))))
+    """Absolute map of one raw score. 10 needs a clearly strong raw, not a hot window."""
+    return int(max(1, min(10, round(4.8 + 0.32 * float(sc)))))
+
+def rate_batch(raws):
+    """1–10 for the clips of one video: absolute quality, then spread by rank.
+
+    A weak raw score cannot become 10 by being the least-bad of a hot video,
+    and mixed raw scores do not collapse to the same integer.
+    """
+    raws = [float(x) for x in raws]
+    n = len(raws)
+    if not n:
+        return []
+    def absolute(s):
+        return max(1.0, min(10.0, 4.8 + 0.32 * s))
+    if n == 1 or max(raws) - min(raws) < 0.6:
+        return [int(max(1, min(10, round(absolute(s))))) for s in raws]
+    lo, hi = min(raws), max(raws)
+    span = hi - lo
+    best = absolute(hi)
+    if hi < 8:
+        best = min(best, 7.4)
+    elif hi < 12:
+        best = min(best, 9.2)
+    else:
+        best = max(best, 9.6)
+    spread = min(4.0, 0.9 * span)
+    out = []
+    for s in raws:
+        rel = (s - lo) / span
+        target = best - (1 - rel) * spread
+        target = min(target, absolute(s) + 1.0)
+        if s < 8:
+            target = min(target, 8.4)
+        if s < 3:
+            target = min(target, 6.4)
+        if s < 0:
+            target = min(target, 5.2)
+        out.append(int(max(1, min(10, round(target)))))
+    return out
 
 def _stub_sentence(sents, i):
     """A pause-split scrap ('What', 'He'), not a sentence that can open its own clip."""
@@ -520,12 +565,16 @@ def _fit_sentence_window(sents, a, b, dmin, dmax, use_hard=True):
                     break
                 bb += 1
     if dur(aa, bb) < dmin:
+        # A breath under ~3.5s is still this answer. Polish speech (and Polish
+        # autosubs) pause longer than 1.5s between short clauses, and refusing
+        # to join them left only the two sentences that were already long enough.
+        # A neighbour that can be its own clip is not swallowed.
         while bb + 1 < len(sents) and dur(aa, bb) < dmin and dur(aa, bb + 1) <= dmax:
-            if sents[bb + 1]["s"] - sents[bb]["e"] > 1.5:
-                break  # next topic, not the rest of this sentence
+            if one(bb + 1) >= dmin or sents[bb + 1]["s"] - sents[bb]["e"] > 3.5:
+                break
             bb += 1
         while aa > 0 and dur(aa, bb) < dmin and dur(aa - 1, bb) <= dmax:
-            if sents[aa]["s"] - sents[aa - 1]["e"] > 1.5:
+            if one(aa - 1) >= dmin or sents[aa]["s"] - sents[aa - 1]["e"] > 3.5:
                 break
             aa -= 1
     if dmin <= dur(aa, bb) <= dmax:
@@ -699,6 +748,8 @@ def find_moments(words, lang, loud, hop, heat, n, dmin=20, dmax=60, regions=None
     for m in picked:
         m.pop("ss", None); m.pop("ee", None); m.pop("a", None); m.pop("b", None)
     picked.sort(key=lambda m: -m["score_raw"])
+    for m, r in zip(picked, rate_batch([m["score_raw"] for m in picked])):
+        m["score"] = r
     return picked
 
 def _cap_first(s):
@@ -752,7 +803,7 @@ def _strip_trail(words):
     return words
 
 def _shorten_phrase(phrase, limit=TITLE_MAX):
-    """Cut on a clause or a word boundary. Prefer 40–70 characters. Never mid-word."""
+    """Cut on a clause boundary when there is one, otherwise on a word. Never mid-word."""
     phrase = (phrase or "").strip()
     if len(phrase) <= limit:
         return phrase
@@ -791,9 +842,9 @@ powiedział powiedziała chodzi kosztował kupiłem kupił nosiłem nosił wysz�
 def _has_verb(text):
     for w in re.findall(r"[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż']+", text or ""):
         t = norm(w)
-        if t in _CLAUSE_VERBS:
+        if t in _CLAUSE_VERBS or t in {"would", "could", "should", "have", "had", "been"}:
             return True
-        if len(t) > 3 and re.search(r"(łem|łam|liśmy|łyśmy|ował|owała|owało|esz|isz|asz)$", t):
+        if len(t) > 3 and re.search(r"(łem|łam|liśmy|łyśmy|ował|owała|owało|esz|isz|asz|ała|ało|ały|ali|eli|uje|ują|enia)$", t):
             return True
         if t.endswith("ed") and len(t) > 4:
             return True
@@ -846,6 +897,9 @@ def clean_title(text):
             bits.pop()
         _strip_trail(bits)
     phrase = _closed_clause(" ".join(bits).strip())
+    # A trim that stops on "worth" or "widocznego" is not a finished thought.
+    if not phrase or _open_ending(phrase):
+        return ""
     toks = [norm(w) for w in phrase.split() if norm(w)]
     if len(toks) < 3 or len(phrase) < 12:
         return ""
@@ -899,6 +953,81 @@ _GRAM = _LEAD | {
     "jakby", "jeśli", "kiedy", "gdzie", "które", "który", "która", "potem", "wtedy", "razem",
 }
 _GENERIC_TAGS = ("#shorts", "#viral")
+
+_HEDGE_RE = re.compile(r"(?i)\b(?:w rzeczywistości|tak naprawdę)\b")
+_SUBORD = {"if", "jeśli", "jezeli", "jeżeli", "gdy", "gdyby", "because", "although", "though",
+           "while", "when", "kiedy", "bo", "że", "ze", "który", "ktory", "which"}
+_OPEN_LAST = {"worth", "warte", "wart", "warta", "warto"}
+
+def _strip_fillers(text):
+    """Drop leading and parenthetical fillers. Keep the comma so the next clause can stand alone."""
+    s = text or ""
+    s = re.sub(r"(?i),\s*\blike\b\s*,", ",", s)
+    s = re.sub(r"(?i)^\s*like\b\s*,", "", s)
+    s = re.sub(
+        r"(?i)(?:,\s*)?\b(?:you know|i mean|na przykład|na przyklad|for example|kind of|sort of)\b\s*,?",
+        ",", s)
+    s = re.sub(r"\s*,\s*", ", ", s)
+    s = re.sub(r"(?:,\s*){2,}", ", ", s)
+    return re.sub(r"\s+", " ", s).strip(" ,")
+
+def _bare_sub(text):
+    """'If he invested…' with no main clause. 'If X, what would Y?' is the whole thought."""
+    bits = (text or "").split()
+    if not bits or norm(bits[0]) not in _SUBORD:
+        return False
+    return "," not in text and ";" not in text
+
+def _open_ending(phrase):
+    words = [w for w in (phrase or "").split() if w]
+    if not words:
+        return True
+    last = norm(words[-1])
+    if last in _OPEN_LAST:
+        return True
+    if last in _TRAIL and not (last == "one" and len(words) >= 2 and words[-2][:1].isupper()):
+        return True
+    if re.search(r"(ego|emu|ych|ymi)$", last):
+        return True  # widocznego: the noun never arrived
+    return False
+
+def _best_title_clause(text):
+    """A complete clause that fits. Never a 70-character chop through the last words."""
+    text = _strip_fillers(text)
+    if not text:
+        return ""
+    if len(text) > TITLE_MAX:
+        tight = re.sub(r"\s+", " ", _HEDGE_RE.sub(" ", text)).strip(" ,")
+        if tight and len(tight) < len(text):
+            text = tight
+    cands = []
+    def consider(chunk):
+        chunk = re.sub(r"\s+", " ", chunk or "").strip(" ,")
+        if not chunk or _bare_sub(chunk):
+            return
+        t = clean_title(chunk)
+        if t and not _open_ending(t) and not _bare_sub(t):
+            cands.append((t, chunk))
+    consider(text)
+    bits = [b.strip() for b in re.split(r"[,;]", text) if b.strip()]
+    for i, bit in enumerate(bits):
+        consider(bit)
+        if i < len(bits) - 1:
+            consider(", ".join(bits[i:]))
+    if not cands:
+        return ""
+    def whole(title, chunk):
+        a = norm(re.sub(r"[.!?…]+$", "", title).split()[-1])
+        b = norm(re.sub(r"[.!?…]+$", "", chunk).split()[-1])
+        return a == b
+    def rank(item):
+        title, chunk = item
+        # A number or a name is the point of the line ("GTA 6"). An uncut clause
+        # beats a prefix that lost its last words ("treated you before").
+        point = bool(re.search(r"\d", title)) or bool(_mid_names(title))
+        return (point, _has_verb(title), whole(title, chunk), title.rstrip().endswith("?"), len(title))
+    cands.sort(key=rank, reverse=True)
+    return cands[0][0]
 
 def _peel_lead(text):
     """Drop a lead-in that cannot open a short. Returns (core, peeled)."""
@@ -963,9 +1092,10 @@ def _hook_sentence(text, lang):
         return ""  # "każde przesyłek…" without the number is a fragment
     if head in {"what", "why", "how", "who", "czy", "dlaczego", "jak", "co", "gdzie", "kiedy"} and len(words) < 5:
         return ""
-    if head in _DANGLING and not re.search(r"\d", core) and not _mid_names(core):
+    # "To" is a Polish subject ("To zmienia…"), not a dangling pronoun, when a verb follows.
+    if head in _DANGLING and not re.search(r"\d", core) and not _mid_names(core) and not _has_verb(core):
         return ""
-    return clean_title(core)
+    return _best_title_clause(core)
 
 def _content_words(text):
     freq = {}
@@ -1050,23 +1180,33 @@ def _tag_token(word):
     return re.sub(r"[^a-z0-9ąćęłńóśźż]", "", norm(word))
 
 _PL_FREQ = None
+_PL_COMMON = None
 def _pl_freq():
-    global _PL_FREQ
+    global _PL_FREQ, _PL_COMMON
     if _PL_FREQ is None:
-        _PL_FREQ = set()
+        _PL_FREQ, _PL_COMMON = set(), set()
         p = APP / "dict" / "pl_50k.txt"
         if p.exists():
             for line in p.read_text(encoding="utf-8").splitlines():
                 w = line.split()
-                if w:
-                    _PL_FREQ.add(w[0].lower())
+                if not w:
+                    continue
+                _PL_FREQ.add(w[0].lower())
+                # Subtitle frequency. przykład / strony / jasona are not topics.
+                if len(w) > 1 and w[1].isdigit() and int(w[1]) >= 2000:
+                    _PL_COMMON.add(w[0].lower())
     return _PL_FREQ
+
+def _too_common_pl(tok):
+    _pl_freq()
+    return norm(tok) in (_PL_COMMON or ())
 
 # Ordinary words that are not a video's topic. "Owns" / "home" / "fatalna" are not #gta6.
 _COMMON_EN = STOP | EXTRA_STOP | set("""owns own owned home house houses video official trailer reaction
 news interview podcast episode music song best worst people world life story today year years time
-real full live part man woman new like just going make made know think look said went come want
-need work money thing things really actually right okay yes yeah hello something anything everything
+real full live lives lived living part man woman new like just going make made know think look said went come want
+need needs work money thing things really actually right okay yes yeah hello something anything everything
+hotel hotels house houses shit fuck fucking bitch asshole damn
 already still never always fatal premiere owner owners""".split())
 _VERB_TAG = set("""owns own owned said says say went go goes going make makes made get gets got
 know knows think thinks tell tells told want wants look looks see sees come comes came take takes
@@ -1089,8 +1229,12 @@ def _verb_tag(tok):
     return False
 
 def _infl_tag(tok):
-    """Genitive and other filler forms: nowego, odebranych. Not a topic noun."""
-    return bool(re.search(r"(ego|emu|ych|ymi|iego|iej|ami)$", norm(tok)))
+    """Genitive and other filler forms: nowego, nadruku. Not a topic noun."""
+    t = norm(tok)
+    if re.search(r"(ego|emu|ych|ymi|iego|iej|ami|ach|owi)$", t):
+        return True
+    # Masculine genitive -u (nadruku). A short indeclinable (menu) is not this.
+    return len(t) >= 6 and t.endswith("u") and not t.endswith("au")
 
 def _known_word(tok, lang):
     t = norm(tok)
@@ -1098,14 +1242,32 @@ def _known_word(tok, lang):
         return t in _pl_freq()
     return t in _COMMON_EN
 
+_BAD_TAG = {"shit", "fuck", "fucking", "fucked", "bitch", "asshole", "damn", "crap",
+            "kurwa", "kurwy", "kurwe", "chuj", "chuja", "pierdol", "jebac", "jebie"}
+
+def _bad_tag(tok):
+    t = norm(tok)
+    return t in _BAD_TAG or t.startswith(("kurw", "pierdol", "jeb"))
+
+def _ordinary(tok):
+    """A normal word, including a simple plural (lives → live, hotels → hotel)."""
+    t = norm(tok)
+    forms = {t}
+    if len(t) > 3 and t.endswith("s"):
+        forms.add(t[:-1])
+    if len(t) > 4 and t.endswith("es"):
+        forms.add(t[:-2])
+    bag = _COMMON_EN | _NOT_TOPIC | STOP | EXTRA_STOP
+    return any(f in bag for f in forms)
+
 def _video_topic(video_title):
-    """At most one real topic from the video title. #gta6, not every word of the title."""
+    """At most one real topic from the video title. #gta6, not 'Lives' from a title-cased sentence."""
     words = re.findall(r"[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż0-9]+", video_title or "")
     i = 0
     while i < len(words):
         if i + 1 < len(words) and words[i].isalpha() and words[i + 1].isdigit():
             tok = _tag_token(words[i] + words[i + 1])
-            if tok:
+            if tok and not _bad_tag(tok) and not _ordinary(tok):
                 return tok
             i += 2
             continue
@@ -1114,17 +1276,37 @@ def _video_topic(video_title):
         if not (w[:1].isupper() and len(w) >= 4):
             continue
         t = _tag_token(w)
-        if not t or t in _GRAM or t in _COMMON_EN or t in _pl_freq() or _verb_tag(t) or _infl_tag(t):
+        if not t or t in _GRAM or _ordinary(t) or _too_common_pl(t) or _verb_tag(t) or _infl_tag(t) or _bad_tag(t):
+            continue
+        if t in _pl_freq() and _too_common_pl(t):
             continue
         return t
     return ""
+
+def _tag_ok(tok, n, proper, lang):
+    """A hashtag has to be a topic. Numbers, profanity, fillers and inflected names are not."""
+    t = _tag_token(tok)
+    if not t or t.isdigit() or _bad_tag(t) or _ordinary(t) or _verb_tag(t) or _infl_tag(t) or _too_common_pl(t):
+        return False
+    if t in _GRAM or t in STOP or t in EXTRA_STOP or t in _NOT_TOPIC:
+        return False
+    if any(c.isalpha() for c in t) and t[-1:].isdigit():
+        return True  # gta6
+    if proper and not _too_common_pl(t):
+        return True
+    if lang == "pl":
+        # A real Polish noun, not a one-off mistranscription (#prostutek) and not #przykład.
+        return t in _pl_freq() and not _too_common_pl(t)
+    return n >= 2 or proper
 
 def _hashtags(text, lang, video_title=""):
     """Nouns and names from this clip, plus at most one title topic and two generic tags."""
     counts, names = {}, set()
     for w in re.findall(r"[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż0-9]+", text or ""):
         t = _tag_token(w)
-        if len(t) >= 4 or (t and t[-1:].isdigit()):
+        if not t or t.isdigit():
+            continue
+        if len(t) >= 4 or t[-1:].isdigit():
             counts[t] = counts.get(t, 0) + 1
     for name in _mid_names(text):
         for bit in name.split():
@@ -1132,19 +1314,11 @@ def _hashtags(text, lang, video_title=""):
     found = []
     def add(tok):
         tok = _tag_token(tok)
-        if not tok or tok in found or tok in _GRAM or tok in STOP or tok in EXTRA_STOP or tok in _NOT_TOPIC:
-            return
-        if _verb_tag(tok) or _infl_tag(tok):
-            return
-        if len(tok) < 4 and not tok[-1:].isdigit():
-            return
-        found.append(tok)
+        if tok and tok not in found:
+            found.append(tok)
+    # A capital that only opens a sentence is not a name (#predilusion). _mid_names already ignores those.
     for t, n in sorted(counts.items(), key=lambda kv: (-kv[1], -int(kv[0] in names), kv[0])):
-        # Once, and not a real word: a mistranscription (#predilusion). A Polish
-        # dictionary word said once can still be the topic (#drzewka). English
-        # topic words have to be said more than once, or they are the title topic.
-        known = lang == "pl" and _known_word(t, lang)
-        if t[-1:].isdigit() or n >= 2 or known:
+        if _tag_ok(t, n, t in names, lang):
             add(t)
         if len(found) >= 6:
             break
@@ -1389,10 +1563,16 @@ def read_frames(src, s, D, W, H):
     p.wait()
 
 def face_track(src, s, D, W, H, fps, step_s=0.2):
+    """Every sample's faces as (time, [(center_x, area), ...]) in source pixels, plus hit ratio.
+
+    960px and a lower score keep the smaller faces in a 16:9 two-shot. The old 640px
+    pass at 0.6 missed them, and the crop then sat on the empty centre.
+    """
     import cv2
-    sc = 640 / W; dw, dh = 640, int(H * sc) // 2 * 2
-    det = cv2.FaceDetectorYN.create(str(YUNET), "", (dw, dh), 0.6, 0.3, 5000)
-    xs, ts, hits, total = [], [], 0, 0
+    dw = min(960, W); dw -= dw % 2
+    sc = dw / float(W); dh = int(H * sc) // 2 * 2
+    det = cv2.FaceDetectorYN.create(str(YUNET), "", (dw, dh), 0.45, 0.3, 5000)
+    samples, hits, total = [], 0, 0
     p = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-ss", f"{s:.3f}", "-i", str(src), "-t", f"{D:.3f}", "-an",
                           "-vf", f"fps={1/step_s:g},scale={dw}:{dh}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"], stdout=subprocess.PIPE)
     n = dw * dh * 3; i = -1
@@ -1401,13 +1581,80 @@ def face_track(src, s, D, W, H, fps, step_s=0.2):
         if len(b) < n: break
         i += 1; total += 1; f = np.frombuffer(b, np.uint8).reshape(dh, dw, 3)
         _, faces = det.detect(f)
-        t = i * step_s
+        found = []
         if faces is not None and len(faces):
-            # largest face, weighted by confidence
-            best = max(faces, key=lambda r: r[2] * r[3] * r[-1])
-            xs.append((best[0] + best[2] / 2) / sc); ts.append(t); hits += 1
+            for r in faces:
+                if float(r[-1]) < 0.4: continue
+                found.append(((float(r[0]) + float(r[2]) / 2) / sc, float(r[2]) * float(r[3])))
+        if found: hits += 1
+        samples.append((i * step_s, found))
     p.stdout.close(); p.wait()
-    return np.array(ts), np.array(xs), hits / max(total, 1)
+    return samples, hits / max(total, 1)
+
+def choose_face_series(samples, W, switch_s=1.3):
+    """One center-x per sample, or None when that person is missing.
+
+    Faces are tracks by horizontal position. The track that is present and large
+    (and, when both are, the one that moves) is the person we follow. A second
+    face does not pull the crop to the gap between them. We switch only after
+    the other person is the only face for switch_s.
+    """
+    tracks, gate = [], max(80.0, 0.16 * W)
+    for i, (_t, faces) in enumerate(samples):
+        taken = set()
+        for cx, size in sorted(faces, key=lambda f: -f[1]):
+            best, dist = None, gate
+            for k, tr in enumerate(tracks):
+                if k in taken: continue
+                d = abs(cx - tr["x"])
+                if d < dist: best, dist = k, d
+            if best is None:
+                tracks.append({"x": cx, "pts": {}}); best = len(tracks) - 1
+            tracks[best]["pts"][i] = (cx, size); tracks[best]["x"] = cx; taken.add(best)
+    if not tracks:
+        return [None] * len(samples)
+    def rank(tr):
+        pts = list(tr["pts"].values()); xs = [p[0] for p in pts]
+        motion = (max(xs) - min(xs)) / float(W) if len(xs) > 1 else 0.0
+        return len(pts) * (sum(p[1] for p in pts) / len(pts)) * (1.0 + min(motion, 0.35))
+    order = sorted(range(len(tracks)), key=lambda k: rank(tracks[k]), reverse=True)
+    active, chosen = order[0], [None] * len(samples)
+    run_k = run_t = None
+    for i, (t, _faces) in enumerate(samples):
+        present = [k for k in order if i in tracks[k]["pts"]]
+        if active in present:
+            chosen[i] = tracks[active]["pts"][i][0]; run_k = None; continue
+        if not present:
+            run_k = None; continue
+        k = max(present, key=lambda k: tracks[k]["pts"][i][1])
+        if run_k != k: run_k, run_t = k, t
+        if t - run_t >= switch_s:
+            active = k; chosen[i] = tracks[k]["pts"][i][0]
+    return chosen
+
+def build_crop_path(samples, nframes, fps, W, cw, hold_s=2.5):
+    """Crop-left path and a mask. A short miss holds the last face instead of jumping to centre."""
+    series = choose_face_series(samples, W)
+    times = [t for t, _ in samples]
+    ft, fx, real_t, real_x = [], [], None, None
+    for t, cx in zip(times, series):
+        if cx is None:
+            if real_x is None or t - real_t > hold_s: continue
+            cx = real_x
+        else:
+            real_t, real_x = t, cx
+        ft.append(t); fx.append(cx)
+    if not ft:
+        return np.full(nframes, (W - cw) / 2.0), np.zeros(nframes, dtype=bool)
+    path = smooth_path(np.asarray(ft, float), np.asarray(fx, float), nframes, fps, W, cw)
+    tf = np.arange(nframes) / float(fps or 25)
+    present = np.zeros(nframes, dtype=bool); j = 0
+    for i, t in enumerate(tf):
+        while j + 1 < len(ft) and ft[j + 1] < t: j += 1
+        near = abs(ft[j] - t) <= hold_s
+        bridged = j + 1 < len(ft) and ft[j] <= t <= ft[j + 1] and ft[j + 1] - ft[j] <= hold_s
+        present[i] = bool(near or bridged)
+    return path, present
 
 def smooth_path(ts, xs, nframes, fps, W, cw):
     t_all = np.arange(nframes) / fps
@@ -1427,28 +1674,16 @@ def render_clip(src, words, m, outp, font, tmp, cap_words=None):
     W, H, fps = probe(src)
     s, e = m["start"], m["end"]; iv = keep_intervals(words, s, e)
     D = e - s
-    ts, xs, ratio = face_track(src, s, D, W, H, fps)
-    mode = "face" if ratio >= 0.35 else "blur"
+    samples, ratio = face_track(src, s, D, W, H, fps)
+    mode = "face" if ratio >= 0.12 else "blur"
     if W / H < 0.7: mode = "native"
     cw = int(H * 9 / 16) // 2 * 2
     nframes = int(D * fps) + 2
-    path = smooth_path(ts, xs, nframes, fps, W, cw) if mode == "face" else None
-    # per-frame face presence: no face within 0.6s -> blurred-fit layout for that frame (slides, b-roll)
+    # Hold the speaker through a short miss. Centre blur is for a real gap, not one dropped frame.
     if mode == "face":
-        tf = np.arange(nframes) / fps
-        near = np.min(np.abs(tf[:, None] - ts[None, :]), axis=1) if len(ts) else np.full(nframes, 9.0)
-        has = near < 0.6
-        # debounce: remove switches shorter than 0.8s
-        k = int(fps * 0.8); hs = has.copy()
-        i = 0
-        while i < nframes:
-            j = i
-            while j < nframes and has[j] == has[i]: j += 1
-            if j - i < k and i > 0: hs[i:j] = hs[i-1]
-            i = j
-        has = hs
+        path, has = build_crop_path(samples, nframes, fps, W, cw)
     else:
-        has = None
+        path, has = None, None
     ass = tmp / (outp.stem + ".ass"); make_ass(cap_words if cap_words is not None else words, iv, ass, font)
     # audio filter: select keep intervals
     sel = "+".join(f"between(t,{a-s:.3f},{b-s:.3f})" for a, b in iv)
