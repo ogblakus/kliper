@@ -652,6 +652,163 @@ def _hashtags_for(video_title):
     return [t[1:] for t in _hashtags("Nic tu nie ma naprawdę.", "pl", video_title)]
 
 
+_DANGLING_END = {
+    "tym", "to", "że", "będzie", "się", "jest", "który", "gdzie", "bo", "a", "i", "ale", "czy",
+    "jak", "na", "w", "z", "do", "od", "that", "the", "a", "to", "of", "and", "but", "which",
+    "is", "will", "one",
+}
+
+
+def _end_word(title):
+    return re.sub(r"[.!?…]+$", "", (title or "").split()[-1]).lower()
+
+
+def test_clip_count_meets_request():
+    """Five real windows with a short pause between them. The old 1s gap dropped neighbors."""
+    import numpy as np
+    from main import log as real_log
+    import main
+    filler = " ".join(f"tok{i}x about this story today friends" for i in range(8))
+    blocks = [
+        f"What good is security if you can see the whole room and the secret truth about money {filler}",
+        f"The jacket cost five dollars and nobody tells you how clothes change the room {filler}",
+        f"Back in 2008 that investment returned around ten billion dollars later on {filler}",
+        f"Imagine the biggest mistake everyone makes when they trust the wrong person {filler}",
+        f"Why does nobody tell you the secret about fear and what actually changed {filler}",
+        f"Please subscribe now and follow me on instagram for the link in the description {filler}",
+    ]
+    words, t = [], 8.0
+    spans = []
+    for text in blocks:
+        start = t
+        bits = text.split()
+        bits[-1] = bits[-1] + "."
+        for w in bits:
+            words.append(word(w, round(t, 3), round(t + 0.18, 3)))
+            t += 0.42
+        spans.append((start, words[-1]["e"]))
+        t += 0.6  # under the old 1 second rejection
+    for a, b in spans:
+        assert b - a >= 20, (a, b, round(b - a, 2))
+    lines = []
+    main.log = lambda *a: lines.append(" ".join(str(x) for x in a))
+    try:
+        moments = find_moments(words, "en", np.zeros(int(t / 0.5) + 30), 0.5, None, n=5, dmin=20, dmax=60)
+    finally:
+        main.log = real_log
+    texts = [m["text"] for m in moments]
+    print(f"  got {len(moments)} of 5")
+    for m in moments:
+        print(f"   {m['start']:.1f}-{m['end']:.1f} raw={m['score_raw']} {m['text'][:64]}")
+    assert len(moments) == 5, texts
+    blob = " ".join(texts).lower()
+    assert "what good is security" in blob
+    assert "jacket" in blob
+    assert "subscribe" not in blob and "instagram" not in blob
+    assert any("promo" in ln for ln in lines), lines
+    # not enough separate speech: only the two real windows, promo stays out
+    short_words = []
+    tt = 4.0
+    for text in blocks[:2]:
+        for w in (text + ".").split():
+            short_words.append(word(w, round(tt, 3), round(tt + 0.18, 3)))
+            tt += 0.42
+        tt += 3
+    few = find_moments(short_words, "en", np.zeros(int(tt / 0.5) + 20), 0.5, None, n=5, dmin=20, dmax=60)
+    assert len(few) == 2
+
+
+def test_titles_stand_alone():
+    bad = [
+        "Każde 10 przesyłek odebranych przez Allegro One równało się tym",
+        "Wcześniej już mieliśmy zapowiedzi, że jednak gdzieś tamta GTA 6 będzie",
+        "One that I went inside?",
+    ]
+    got = [clip_title([s], "pl" if i < 2 else "en") for i, s in enumerate(bad)]
+    print("  titles", got)
+    for src, title in zip(bad, got):
+        assert title and title != src
+        last = _end_word(title)
+        branded = last == "one" and len(title.split()) >= 2 and title.split()[-2][:1].isupper()
+        assert branded or last not in _DANGLING_END
+        assert 12 <= len(title) <= 70
+    assert "10" in got[0] and "allegro" in got[0].lower()
+    assert "tym" not in got[0].lower().split()[-1]
+    assert got[1].lower().split()[-1] not in {"będzie", "że", "gdzieś"}
+    assert "6" in got[1] and ("gta" in got[1].lower() or "zapowiedzi" in got[1].lower())
+    assert not got[2].lower().startswith("one")
+    assert "inside" in got[2].lower() and "went" in got[2].lower()
+    # a real clause in the same window beats the dangling one
+    better = clip_title([bad[0], "Allegro One daje drzewka za paczki."], "pl")
+    assert better.lower().startswith("allegro") and "drzewka" in better.lower()
+    assert "tym" not in better.lower()
+
+
+def test_hashtags_are_clip_topics():
+    from main import _hashtags
+    junk = "Predilusion słuchamy nowego każde przesyłek dzisiaj naprawdę."
+    tags = _hashtags(junk + " Drzewka drzewka za paczki.", "pl", "Fatalna premiera GTA 6")
+    low = [t.lower() for t in tags]
+    print("  pl", low)
+    assert "#gta6" in low
+    for bad in ("#predilusion", "#słuchamy", "#nowego", "#każde", "#przesyłek", "#fatalna", "#premiera", "#dzisiaj"):
+        assert bad not in low, bad
+    assert len([t for t in low if t in {"#shorts", "#viral", "#fyp", "#polska", "#dlaciebie"}]) <= 2
+    home = _hashtags("The security check failed the security gate.", "en", "Who Owns a Home")
+    print("  en", home)
+    assert "#owns" not in home and "#home" not in home
+    used = []
+    a = title_and_tags(
+        {"text": "Security failed the security gate twice tonight.",
+         "sents": ["Security failed the security gate twice tonight really."]},
+        "en", "Who Owns a Home", used)
+    b = title_and_tags(
+        {"text": "The jacket jacket cost five dollars on stage.",
+         "sents": ["The jacket jacket cost five dollars on stage tonight."]},
+        "en", "Who Owns a Home", used)
+    print("  sets", a[2], b[2])
+    assert "#owns" not in a[2] and "#home" not in a[2]
+    assert "#owns" not in b[2] and "#home" not in b[2]
+    assert set(a[2]) != set(b[2])
+    assert len([t for t in a[2] if t in {"#shorts", "#viral"}]) <= 2
+
+
+def test_hyphen_ranges_stay():
+    speech = clean_speech("It costs $3 - 5 dollars today really.")
+    compound = clean_speech("He is well - known around town today.")
+    title = clip_title(["Tickets cost $3 - 5 dollars for everyone there tonight."], "en")
+    print(f"  speech {speech!r}")
+    print(f"  compound {compound!r}")
+    print(f"  title {title!r}")
+    assert "$3-5" in speech and "$3 5" not in speech
+    assert "well-known" in compound
+    assert "$3-5" in title
+    caps = [word("$3", 0.2, 0.4), word("-", 0.41, 0.45), word("5", 0.46, 0.6), word("today", 0.7, 0.9)]
+    p = Path(tempfile.mkdtemp()) / "h.ass"
+    make_ass(caps, [(0.0, 2.0)], p, "Arial", size=40, words_per=6)
+    shown = p.read_text(encoding="utf-8")
+    assert "$3-5" in shown, shown
+    assert "$3 5" not in shown
+
+
+def test_description_is_not_the_title():
+    parts = [
+        "What good is security if you can see the whole room clearly now.",
+        "What good is security if you can see the whole room.",
+        "The jacket cost five dollars and still looked new on stage tonight.",
+    ]
+    title, cap, _tags = title_and_tags({"text": " ".join(parts), "sents": list(parts)}, "en", "Big Interview")
+    lines = [ln for ln in cap.splitlines() if ln and not ln.startswith("#")]
+    print(f"  title {title!r}")
+    print(f"  lines {lines}")
+    assert lines[0] == title
+    assert len(lines) >= 2
+    ctx = lines[1]
+    assert "jacket" in ctx.lower()
+    assert ctx.strip(". ") != title.strip(". ")
+    assert not (ctx.lower() in title.lower() or title.lower() in ctx.lower())
+
+
 def test_js_rating_matches():
     node = shutil.which("node")
     if not node:

@@ -289,11 +289,20 @@ _LEAD_FILL = {
     "ale", "więc", "bo", "że", "ze", "aby", "oraz", "albo",
 }
 # Stripped from the end after punctuation is gone, repeatedly (PL + EN).
+# A title that ends on one of these is unfinished. Polish and English function words,
+# plus auxiliaries that point at a word that never arrived ("będzie", "is", "will").
 _TRAIL = _CONJ | {
     "i", "a", "ale", "że", "ze", "jednak", "więc", "bo", "aby", "oraz", "albo", "czyli",
     "and", "but", "so", "that", "because", "or", "nor", "which", "while", "although", "though",
     "um", "uh", "like", "yeah", "just", "also", "then", "eee", "yyy", "to", "if", "no",
+    "tym", "tego", "tej", "ten", "ta", "te", "się", "sie", "jest", "są", "sa", "będzie", "bedzie",
+    "który", "ktory", "która", "ktora", "które", "ktore", "gdzie", "czy", "jak", "na", "w", "z",
+    "do", "od", "po", "za", "dla", "o", "u", "ku", "we", "ze", "co",
+    "the", "an", "of", "is", "will", "one", "as", "with", "for", "from", "at", "in", "on",
+    "into", "than", "this", "it", "be", "are", "was", "were", "been", "by", "or",
 }
+# Verbs that mean nothing once their complement was cut off ("równało się tym").
+_HOLLOW = {"równało", "rownalo", "równał", "rownal", "równa", "znaczyło", "oznacza", "oznaczało", "polegało", "polega"}
 TITLE_MAX = 70
 _CLIP_FILE = re.compile(r"^clip_\d+\.", re.I)
 _SENT_END = re.compile(r"[.!?…][\"'”»)\]]*$")
@@ -479,11 +488,17 @@ def clip_rating(sc):
     """Raw heuristic sum -> integer 1–10 (5 is a neutral clip)."""
     return int(max(1, min(10, round(5 + 0.6 * sc))))
 
+def _stub_sentence(sents, i):
+    """A pause-split scrap ('What', 'He'), not a sentence that can open its own clip."""
+    nwords = sents[i]["i1"] - sents[i]["i0"] + 1
+    return nwords <= 5 and (sents[i]["e"] - sents[i]["s"]) <= 3.2
+
 def _fit_sentence_window(sents, a, b, dmin, dmax, use_hard=True):
     """Nudge edges onto a sentence boundary. Never drop a window that already fits min/max.
 
-    A fragment shorter than dmin can be pulled in (so a clip still starts at "What").
-    A neighbouring sentence that is already long enough to be its own clip is left alone.
+    Only a short leading scrap is pulled in, so a clip still starts at "What".
+    A full neighbouring sentence is left alone: swallowing it is what made five
+    requested clips collapse into two or three overlapping ones.
     """
     def dur(i, j):
         return sents[j]["e"] - sents[i]["s"]
@@ -495,17 +510,23 @@ def _fit_sentence_window(sents, a, b, dmin, dmax, use_hard=True):
         return None
     aa, bb = a, b
     if use_hard:
-        while aa > 0 and not sents[aa]["hard_start"] and one(aa - 1) < dmin and dur(aa - 1, bb) <= dmax:
+        while aa > 0 and not sents[aa]["hard_start"] and _stub_sentence(sents, aa - 1) and dur(aa - 1, bb) <= dmax:
             aa -= 1
         # A window that already ends a sentence and is long enough stays put.
         # Pulling in the next short fragment (an outro, a promo) must not replace it.
         if dur(aa, bb) < dmin or not sents[bb]["end_ok"]:
             while bb + 1 < len(sents) and not sents[bb]["hard_end"] and one(bb + 1) < dmin and dur(aa, bb + 1) <= dmax:
+                if dur(aa, bb) >= dmin and sents[bb]["end_ok"]:
+                    break
                 bb += 1
     if dur(aa, bb) < dmin:
         while bb + 1 < len(sents) and dur(aa, bb) < dmin and dur(aa, bb + 1) <= dmax:
+            if sents[bb + 1]["s"] - sents[bb]["e"] > 1.5:
+                break  # next topic, not the rest of this sentence
             bb += 1
         while aa > 0 and dur(aa, bb) < dmin and dur(aa - 1, bb) <= dmax:
+            if sents[aa]["s"] - sents[aa - 1]["e"] > 1.5:
+                break
             aa -= 1
     if dmin <= dur(aa, bb) <= dmax:
         return aa, bb
@@ -564,41 +585,120 @@ def find_moments(words, lang, loud, hop, heat, n, dmin=20, dmax=60, regions=None
             if raw_span and raw_span != fit and sc_fit != "seen" and (sc_fit == "skip" or (isinstance(sc_fit, float) and sc_fit <= -50)):
                 _add(raw_span)
     cands.sort(key=lambda c: -c[0])
-    picked = []
+    titles = {}
 
-    def _take(c, fill):
+    def _title_for(a2, b2, parts):
+        key = (a2, b2)
+        if key not in titles:
+            titles[key] = clip_title(parts, lang) or _plain_title(parts)
+        return titles[key]
+
+    def _hits(s, e, into):
+        # Speech that actually overlaps. The old rule demanded a 1s gap, so the
+        # next clip was dropped whenever the pause was only a fraction of a second.
+        return any(not (e <= p["ss"] + 0.05 or s >= p["ee"] - 0.05) for p in into)
+
+    def _place(bs, be, into, ss, ee):
+        for p in into:
+            if be <= p["start"] + 0.02 or bs >= p["end"] - 0.02:
+                continue
+            if ee <= p["ss"] + 0.08:
+                be = min(be, p["start"])
+            elif ss >= p["ee"] - 0.08:
+                bs = max(bs, p["end"])
+            else:
+                return None
+        if be - bs < 1:
+            return None
+        return round(max(0, bs), 3), round(be, 3)
+
+    def _take(c, fill, into):
         sc, a2, b2, why = c
         if sc <= -50:
-            return False  # promo, loop, or too little speech — never used as filler
+            return False, (why[0] if why else "junk")
         if not fill and sc < MIN_RAW:
-            return False
+            return False, "threshold"
         s, e = sents[a2]["s"], sents[b2]["e"]
-        if not all(e <= p["start"] - 1 or s >= p["end"] + 1 for p in picked):
-            return False
+        if _hits(s, e, into):
+            return False, "overlap"
         parts = [clean_speech(sents[k]["text"]) for k in range(a2, b2 + 1)]
         parts = [p for p in parts if p]
         if not parts:
-            return False
-        title = clip_title(parts, lang) or (_plain_title(parts) if fill else "")
+            return False, "no-speech"
+        title = _title_for(a2, b2, parts)
         if not title:
-            return False
+            return False, "no-title"
         bs, be = clip_bounds(words, sents[a2]["i0"], sents[b2]["i1"])
-        if any(not (be <= p["start"] + 0.05 or bs >= p["end"] - 0.05) for p in picked):
-            return False
-        picked.append({"start": bs, "end": be, "score": clip_rating(sc), "score_raw": round(sc, 2),
-                       "why": why, "hook": parts[0], "text": clean_speech(" ".join(parts)), "sents": parts,
-                       "title": title})
-        return True
+        placed = _place(bs, be, into, s, e)
+        if not placed:
+            return False, "overlap"
+        bs, be = placed
+        into.append({"start": bs, "end": be, "score": clip_rating(sc), "score_raw": round(sc, 2),
+                     "why": why, "hook": parts[0], "text": clean_speech(" ".join(parts)), "sents": parts,
+                     "title": title, "ss": s, "ee": e, "a": a2, "b": b2})
+        return True, ""
 
-    for c in cands:
-        if len(picked) >= n:
-            break
-        _take(c, fill=False)
-    if len(picked) < n:
-        for c in cands:
-            if len(picked) >= n:
+    def _pack(order, fill, into):
+        for c in order:
+            if len(into) >= n:
                 break
-            _take(c, fill=True)
+            if any(p["a"] == c[1] and p["b"] == c[2] for p in into):
+                continue
+            _take(c, fill, into)
+        return into
+
+    picked = _pack(cands, False, [])
+    if len(picked) < n:
+        # Weaker windows fill the gaps. Junk (promo, loop, sparse) stays out.
+        _pack(cands, True, picked)
+    # One long window can sit on top of two clips that do not touch each other.
+    # Split it only when that raises the count. Higher scores stay if they are not the blocker.
+    guard = 0
+    while len(picked) < n and guard < n:
+        guard += 1
+        split = False
+        for i in sorted(range(len(picked)), key=lambda i: picked[i]["ss"] - picked[i]["ee"]):
+            blocker = picked[i]
+            base = [q for j, q in enumerate(picked) if j != i]
+            added = 0
+            for c in cands:
+                if c[0] <= -50 or len(base) >= n:
+                    continue
+                s, e = sents[c[1]]["s"], sents[c[2]]["e"]
+                if e <= blocker["ss"] + 0.05 or s >= blocker["ee"] - 0.05:
+                    continue
+                if any(p["a"] == c[1] and p["b"] == c[2] for p in base):
+                    continue
+                ok, _reason = _take(c, True, base)
+                if ok:
+                    added += 1
+            if added >= 2 and len(base) > len(picked):
+                picked = base
+                split = True
+                break
+        if not split:
+            break
+    picked_keys = {(p["a"], p["b"]) for p in picked}
+    for c in cands:
+        a2, b2 = c[1], c[2]
+        if (a2, b2) in picked_keys:
+            continue
+        sc, why = c[0], c[3]
+        s, e = sents[a2]["s"], sents[b2]["e"]
+        if sc <= -50:
+            reason = why[0] if why else "junk"
+        elif _hits(s, e, picked):
+            reason = "overlap"
+        elif len(picked) >= n:
+            reason = "cap"
+        else:
+            parts = [clean_speech(sents[k]["text"]) for k in range(a2, b2 + 1)]
+            parts = [p for p in parts if p]
+            reason = "no-title" if not parts or not _title_for(a2, b2, parts) else "left-out"
+        log(f"drop {s:.1f}-{e:.1f} raw={sc:.2f} {reason} | {sents[a2]['text'][:48]}")
+    for m in picked:
+        m.pop("ss", None); m.pop("ee", None); m.pop("a", None); m.pop("b", None)
+    picked.sort(key=lambda m: -m["score_raw"])
     return picked
 
 def _cap_first(s):
@@ -626,7 +726,9 @@ def _title_ok(t):
     if not t: return False
     if t.lower().strip(" .") in {"best spoken moment", "najlepszy moment filmu"}: return False
     if re.search(r"[,;:]\s*$", t): return False
-    if norm(t.split()[-1]) in _TRAIL: return False
+    last = norm(t.split()[-1])
+    if last in _TRAIL and not (last == "one" and len(t.split()) >= 2 and t.split()[-2][:1].isupper()):
+        return False
     if PROMO.search(t): return False
     return True
 
@@ -644,30 +746,89 @@ def _is_lead_fill(w):
 
 def _strip_trail(words):
     while words and norm(words[-1]) in _TRAIL:
+        if norm(words[-1]) == "one" and len(words) >= 2 and words[-2][:1].isupper():
+            break  # "Allegro One", not the dangling English "one"
         words.pop()
     return words
 
 def _shorten_phrase(phrase, limit=TITLE_MAX):
-    """Cut on a clause or a word boundary. Never in the middle of a word."""
+    """Cut on a clause or a word boundary. Prefer 40–70 characters. Never mid-word."""
     phrase = (phrase or "").strip()
     if len(phrase) <= limit:
         return phrase
     head = phrase[:limit]
-    if not phrase[limit].isspace():
+    if limit < len(phrase) and not phrase[limit].isspace():
         sp = head.rfind(" ")
         head = head[:sp] if sp > 0 else ""
     head = head.rstrip()
-    comma = max(head.rfind(", "), head.rfind("; "))
-    if comma >= 40:
-        head = head[:comma]
+    cut = -1
+    for sep in (", ", "; ", " and ", " but ", " because ", " or ", " i ", " ale ", " że ", " bo "):
+        cut = max(cut, head.rfind(sep))
+    if cut >= 40:
+        head = head[:cut]
     return head.strip(" \t,;:–—-…")
+
+def _glue_dashes(text):
+    """Keep '$3 - 5' and 'well - known'. A lone dash used to be dropped, leaving '$3 5'."""
+    text = re.sub(r"(\d)\s*[-–—]\s*(\d)", r"\1-\2", text or "")
+    text = re.sub(
+        r"([A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]{2})\s+[-–—]\s+([A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]{2})",
+        r"\1-\2", text)
+    return text
 
 def clean_speech(text):
     """Drop the same non-speech tokens burned subtitles and titles already skip."""
+    text = _glue_dashes(text)
     return " ".join(w for w in re.sub(r"\s+", " ", text or "").split() if not _junk_token(w)).strip()
 
+_CLAUSE_VERBS = set("""is are was were am do does did has have had can could would should will
+tell tells told say says said make makes made go goes went see saw know knew think thought want
+needs give gives gave get gets got take took look come came buy bought wear wore cost costs
+changed change listen stop imagine trust fail failed return returned forget forgets
+mieliśmy miał miała miało mam masz ma mają jest są był była było daje dają idzie poszedł
+powiedział powiedziała chodzi kosztował kupiłem kupił nosiłem nosił wyszło wyszla""".split())
+
+def _has_verb(text):
+    for w in re.findall(r"[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż']+", text or ""):
+        t = norm(w)
+        if t in _CLAUSE_VERBS:
+            return True
+        if len(t) > 3 and re.search(r"(łem|łam|liśmy|łyśmy|ował|owała|owało|esz|isz|asz)$", t):
+            return True
+        if t.endswith("ed") and len(t) > 4:
+            return True
+    return False
+
+def _closed_clause(phrase):
+    """Drop a tail that cannot finish a thought, and a hollow verb left without its object."""
+    words = [w for w in (phrase or "").split() if w]
+    _strip_trail(words)
+    while words and norm(words[-1]) in _HOLLOW:
+        words.pop()
+        _strip_trail(words)
+    phrase = " ".join(words).strip()
+    if "," not in phrase:
+        return phrase
+    left, right = phrase.rsplit(",", 1)
+    if not (_has_verb(left) and not _has_verb(right)):
+        return phrase
+    extra = []
+    for w in right.split():
+        b = _bare_word(w)
+        if not b or norm(b) in _TRAIL or norm(b) in _GRAM or norm(b) in _HOLLOW:
+            continue
+        if b[:1].isupper() or any(ch.isdigit() for ch in b):
+            extra.append(b)
+    phrase = (left.strip() + (" " + " ".join(extra) if extra else "")).strip()
+    words = phrase.split()
+    _strip_trail(words)
+    while words and norm(words[-1]) in _HOLLOW:
+        words.pop()
+    return " ".join(words).strip()
+
 def clean_title(text):
-    """One sentence: keep its start, drop trailing conjunctions, cap around 70 characters."""
+    """One clause that can stand alone: no dangling ending, about 40–70 characters."""
+    text = _glue_dashes(text)
     words = [w for w in re.sub(r"\s+", " ", text or "").strip().split() if not _junk_token(w)]
     words = [w.strip(" \t\"'“”„«»()[]") for w in words]
     words = [w for w in words if w]
@@ -675,6 +836,7 @@ def clean_title(text):
         words.pop(0)
     _strip_trail(words)
     phrase = re.sub(r"[\s,;:–—\-…]+$", "", " ".join(words)).strip()
+    phrase = _closed_clause(phrase)
     phrase = _shorten_phrase(phrase)
     bits = [w for w in phrase.split() if w]
     _strip_trail(bits)
@@ -683,9 +845,11 @@ def clean_title(text):
         if not bits[-1]:
             bits.pop()
         _strip_trail(bits)
-    phrase = " ".join(bits).strip()
+    phrase = _closed_clause(" ".join(bits).strip())
     toks = [norm(w) for w in phrase.split() if norm(w)]
-    if len(toks) < 3 or len(phrase) < 15:
+    if len(toks) < 3 or len(phrase) < 12:
+        return ""
+    if len(phrase) < 15 and not _has_verb(phrase):
         return ""
     if all(t in _LEAD or t in _TRAIL for t in toks):
         return ""
@@ -695,12 +859,17 @@ def clean_title(text):
     return phrase
 
 def _complete_sentences(parts):
-    """Join pause-split fragments up to the next . ! ? so the title is a whole sentence."""
+    """Join a short pause-split fragment to the next . ! ? . A long chunk stays its own line."""
     out, buf = [], []
     for p in parts:
         p = re.sub(r"\s+", " ", p or "").strip()
         if not p:
             continue
+        # Joining a long unfinished line to the next sentence hid the real clause
+        # ("…równało się tym" + "Allegro One daje drzewka…").
+        if buf and len(" ".join(buf)) >= 40:
+            out.append(" ".join(buf))
+            buf = []
         buf.append(p)
         if _sent_punct(p):
             out.append(" ".join(buf))
@@ -783,6 +952,9 @@ def _hook_sentence(text, lang):
     peeled = True
     while core and peeled:
         core, peeled = _peel_lead(core)
+    # "One that I went inside?" has no antecedent. Keep the clause that does.
+    core = re.sub(r"(?i)^one that\b", "", core).strip(" ,")
+    core = re.sub(r"(?i)^(that|which|who)\s+(i|we|you|he|she|they|ja|my|ty)\b", r"\2", core).strip(" ,")
     if not core:
         return ""
     words = core.split()
@@ -848,6 +1020,12 @@ def _pick_title(parts, lang, video_title=""):
             sc += 2
         if _mid_names(p):
             sc += 2
+        if _has_verb(t):
+            sc += 5  # a clause with a verb beats a noun phrase that trails off
+        else:
+            sc -= 2
+        if 40 <= len(t) <= TITLE_MAX:
+            sc += 1.5
         scored.append((sc, -i, t, p))
     if scored:
         scored.sort(reverse=True)
@@ -871,57 +1049,115 @@ def _clip_parts(m):
 def _tag_token(word):
     return re.sub(r"[^a-z0-9ąćęłńóśźż]", "", norm(word))
 
+_PL_FREQ = None
+def _pl_freq():
+    global _PL_FREQ
+    if _PL_FREQ is None:
+        _PL_FREQ = set()
+        p = APP / "dict" / "pl_50k.txt"
+        if p.exists():
+            for line in p.read_text(encoding="utf-8").splitlines():
+                w = line.split()
+                if w:
+                    _PL_FREQ.add(w[0].lower())
+    return _PL_FREQ
+
+# Ordinary words that are not a video's topic. "Owns" / "home" / "fatalna" are not #gta6.
+_COMMON_EN = STOP | EXTRA_STOP | set("""owns own owned home house houses video official trailer reaction
+news interview podcast episode music song best worst people world life story today year years time
+real full live part man woman new like just going make made know think look said went come want
+need work money thing things really actually right okay yes yeah hello something anything everything
+already still never always fatal premiere owner owners""".split())
+_VERB_TAG = set("""owns own owned said says say went go goes going make makes made get gets got
+know knows think thinks tell tells told want wants look looks see sees come comes came take takes
+took give gives gave buy bought wear wore cost costs do does did has have had can could would
+should will słuchamy sluchamy daje dają idzie mówi powiedział powiedziała mamy macie jest są
+słucha słuchaj odbierasz odbiera""".split())
+# Adverbs and light modifiers. They are not the topic of a clip.
+_NOT_TOPIC = set("""dzisiaj teraz bardzo naprawdę tutaj potem wtedy właśnie trochę tylko już też może
+really actually today still clearly good whole right just like very already never always something
+anything everything okay yes yeah hello there here because however really actually""".split())
+
+def _verb_tag(tok):
+    t = norm(tok)
+    if t in _VERB_TAG or t in _TRAIL:
+        return True
+    if re.search(r"(esz|asz|isz|amy|emy|imy|acie|ecie|ić|yć|ać|ować)$", t):
+        return True
+    if re.search(r"(ing|ed)$", t) and len(t) > 5:
+        return True
+    return False
+
+def _infl_tag(tok):
+    """Genitive and other filler forms: nowego, odebranych. Not a topic noun."""
+    return bool(re.search(r"(ego|emu|ych|ymi|iego|iej|ami)$", norm(tok)))
+
+def _known_word(tok, lang):
+    t = norm(tok)
+    if lang == "pl":
+        return t in _pl_freq()
+    return t in _COMMON_EN
+
+def _video_topic(video_title):
+    """At most one real topic from the video title. #gta6, not every word of the title."""
+    words = re.findall(r"[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż0-9]+", video_title or "")
+    i = 0
+    while i < len(words):
+        if i + 1 < len(words) and words[i].isalpha() and words[i + 1].isdigit():
+            tok = _tag_token(words[i] + words[i + 1])
+            if tok:
+                return tok
+            i += 2
+            continue
+        i += 1
+    for w in words:
+        if not (w[:1].isupper() and len(w) >= 4):
+            continue
+        t = _tag_token(w)
+        if not t or t in _GRAM or t in _COMMON_EN or t in _pl_freq() or _verb_tag(t) or _infl_tag(t):
+            continue
+        return t
+    return ""
+
 def _hashtags(text, lang, video_title=""):
-    """Names and topic words only, plus at most two generic tags. #gta6 from 'GTA 6'."""
+    """Nouns and names from this clip, plus at most one title topic and two generic tags."""
+    counts, names = {}, set()
+    for w in re.findall(r"[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż0-9]+", text or ""):
+        t = _tag_token(w)
+        if len(t) >= 4 or (t and t[-1:].isdigit()):
+            counts[t] = counts.get(t, 0) + 1
+    for name in _mid_names(text):
+        for bit in name.split():
+            names.add(_tag_token(bit))
     found = []
     def add(tok):
         tok = _tag_token(tok)
-        if not tok or tok in _GRAM or tok in found:
+        if not tok or tok in found or tok in _GRAM or tok in STOP or tok in EXTRA_STOP or tok in _NOT_TOPIC:
+            return
+        if _verb_tag(tok) or _infl_tag(tok):
             return
         if len(tok) < 4 and not tok[-1:].isdigit():
             return
         found.append(tok)
-    def pairs(src, names_only):
-        words = re.findall(r"[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż0-9]+", src or "")
-        i = 0
-        while i < len(words):
-            if i + 1 < len(words) and words[i].isalpha() and words[i + 1].isdigit():
-                add(words[i] + words[i + 1])
-                i += 2
-                continue
-            if not names_only or (words[i][:1].isupper() and len(words[i]) >= 4):
-                add(words[i])
-            i += 1
-    for name in _mid_names(text) + _mid_names(video_title or ""):
-        for bit in name.split():
-            add(bit)
-    pairs(video_title or "", names_only=False)
-    # video-title topic tags are capped later; window words fill the rest by frequency
-    freq = {}
-    for w in re.findall(r"[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż0-9]+", text or ""):
-        t = _tag_token(w)
-        if len(t) >= 4 and t not in _GRAM:
-            freq[t] = freq.get(t, 0) + 1
-    for t, _n in sorted(freq.items(), key=lambda kv: (-kv[1], kv[0])):
-        if t.endswith(("esz", "asz", "isz")):
-            continue  # 2nd-person verbs ("odbierasz") are not topic tags
-        add(t)
-        if len(found) >= 4:
+    for t, n in sorted(counts.items(), key=lambda kv: (-kv[1], -int(kv[0] in names), kv[0])):
+        # Once, and not a real word: a mistranscription (#predilusion). A Polish
+        # dictionary word said once can still be the topic (#drzewka). English
+        # topic words have to be said more than once, or they are the title topic.
+        known = lang == "pl" and _known_word(t, lang)
+        if t[-1:].isdigit() or n >= 2 or known:
+            add(t)
+        if len(found) >= 6:
             break
-    # 1–2 tags that came from the video title, then other topic tags, then two generics.
-    video_set = set()
-    vw = re.findall(r"[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż0-9]+", video_title or "")
-    i = 0
-    while i < len(vw):
-        if i + 1 < len(vw) and vw[i].isalpha() and vw[i + 1].isdigit():
-            video_set.add(_tag_token(vw[i] + vw[i + 1]))
-            i += 2
-            continue
-        video_set.add(_tag_token(vw[i]))
-        i += 1
-    from_title = [t for t in found if t in video_set][:2]
-    rest = [t for t in found if t not in from_title]
-    tags = ["#" + t for t in (from_title + rest)[:4]]
+    topic = _video_topic(video_title)
+    core = []
+    if topic and topic not in _GRAM and not _verb_tag(topic):
+        core.append(topic)
+    for t in found:
+        if t not in core:
+            core.append(t)
+        if len(core) >= 4:
+            break
+    tags = ["#" + t for t in core[:4]]
     for g in _GENERIC_TAGS:
         if len([x for x in tags if x in _GENERIC_TAGS]) >= 2:
             break
@@ -929,9 +1165,41 @@ def _hashtags(text, lang, video_title=""):
             tags.append(g)
     return tags
 
+def _dedupe_tags(tags, used):
+    """Later clips must not ship the same tag set as an earlier clip."""
+    generic = [t for t in tags if t in _GENERIC_TAGS][:2]
+    core = [t for t in tags if t not in _GENERIC_TAGS]
+    seen = {tuple(sorted(x.lower() for x in row)) for row in used}
+    while True:
+        proposal = core + generic
+        key = tuple(sorted(x.lower() for x in proposal))
+        if key not in seen:
+            if proposal:
+                used.append(proposal)
+            return proposal
+        if len(core) > 1:
+            core = core[:-1]
+        elif generic:
+            generic = generic[:-1]
+        elif core:
+            core = []
+        else:
+            return []
+
+def _near_dup(a, b):
+    def toks(s):
+        return [norm(w) for w in re.findall(r"[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż0-9$]+", s or "") if len(norm(w)) > 2]
+    ta, tb = toks(a), toks(b)
+    if not ta or not tb:
+        return False
+    sa, sb = set(ta), set(tb)
+    if len(sa & sb) >= 0.7 * min(len(sa), len(sb)):
+        return True
+    ja, jb = " ".join(ta), " ".join(tb)
+    return ja in jb or jb in ja
+
 def _context_sentence(parts, title):
     """One sentence from the window that is not the title and not a backwards reference."""
-    title_key = re.sub(r"\W+", "", (title or "").lower())
     cands = []
     for p in _complete_sentences(parts):
         t = clean_speech(p)
@@ -939,8 +1207,7 @@ def _context_sentence(parts, title):
             continue
         if _hook_sentence(p, "en") == "" and _peel_lead(t)[1]:
             continue
-        key = re.sub(r"\W+", "", t.lower())
-        if not key or key == title_key:
+        if _near_dup(t, title):
             continue
         cands.append(_shorten_phrase(t, 120).rstrip(" ,;"))
     if not cands:
@@ -948,7 +1215,7 @@ def _context_sentence(parts, title):
     cands.sort(key=lambda s: (bool(re.search(r"\d", s)) + bool(_mid_names(s)), len(s)), reverse=True)
     return cands[0]
 
-def title_and_tags(m, lang, video_title=""):
+def title_and_tags(m, lang, video_title="", used=None):
     if m.get("text"):
         m["text"] = clean_speech(m["text"])
     parts = _clip_parts(m)
@@ -960,6 +1227,8 @@ def title_and_tags(m, lang, video_title=""):
         return "", "", []
     m["hook"] = clean_speech(src or title)
     tags = _hashtags(m.get("text") or src or "", lang, video_title)
+    if used is not None:
+        tags = _dedupe_tags(tags, used)
     ctx = _context_sentence(parts or [m.get("text") or ""], title)
     cap_bits = [title]
     if ctx and re.sub(r"\W+", "", ctx.lower()) != re.sub(r"\W+", "", title.lower()):
@@ -1030,7 +1299,34 @@ def ass_time(t):
     t = max(0, t); h = int(t // 3600); m = int(t % 3600 // 60); s = t % 60
     return f"{h}:{m:02d}:{s:05.2f}"
 
+def _glue_caption_words(ws):
+    """Join '$3' '-' '5' and 'well' '-' 'known' before a lone dash is thrown out."""
+    dashes = {"-", "–", "—"}
+    def bare(w):
+        return (w or "").strip()
+    def numish(w):
+        return bool(re.search(r"\d", w))
+    def wordish(w):
+        return bool(re.search(r"[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]{2}", w))
+    out, i = [], 0
+    while i < len(ws):
+        if i + 2 < len(ws) and bare(ws[i + 1]["w"]) in dashes:
+            a, c = bare(ws[i]["w"]), bare(ws[i + 2]["w"]).lstrip("-–—")
+            if (numish(a) and numish(c)) or (wordish(a) and wordish(c) and a[-1:].isalpha() and c[:1].isalpha()):
+                j = dict(ws[i]); j["w"] = a + "-" + c; j["e"] = ws[i + 2]["e"]
+                out.append(j); i += 3; continue
+        tok = bare(ws[i]["w"])
+        if out and numish(out[-1]["w"]) and re.match(r"^[-–—]\d", tok):
+            prev = dict(out[-1])
+            prev["w"] = prev["w"].rstrip("-–—") + "-" + tok.lstrip("-–—")
+            prev["e"] = ws[i]["e"]
+            out[-1] = prev
+            i += 1; continue
+        out.append(ws[i]); i += 1
+    return out
+
 def make_ass(words, iv, path, font, size=112, hl="&H0000E5FF", words_per=3):
+    words = _glue_caption_words(words)
     ws = [w for w in words if not _junk_token(w["w"]) and any(w["s"] < b and w["e"] > a for a, b in iv)]
     ws.sort(key=lambda w: (w["s"], w["e"]))
     out_end = sum(b - a for a, b in iv)
@@ -1067,7 +1363,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             parts = []
             for j, x in enumerate(ch):
                 t = re.sub(r"[{}\\]", "", x["w"]).upper()
-                t = re.sub(r"[,.;:]$", "", t).lstrip("-")
+                t = re.sub(r"[,.;:]$", "", t)
+                if t[:1] == "-" and not t[1:2].isdigit():
+                    t = t[1:]
                 parts.append(f"{{\\c{hl}\\fscx108\\fscy108}}{t}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}" if j == k else t)
             pop = "{\\fad(0,0)}"
             lines.append([st, en, f"{pop}{' '.join(parts)}"])
@@ -1235,9 +1533,9 @@ def main():
             tjp.write_text(json.dumps(tr, ensure_ascii=False), encoding="utf-8")
         except Exception as e:
             log("spellcheck skipped:", e)
-    kept = []
+    kept, used_tags = [], []
     for m in moments:
-        m["title"], m["caption"], m["tags"] = title_and_tags(m, lang, meta.get("title") or "")
+        m["title"], m["caption"], m["tags"] = title_and_tags(m, lang, meta.get("title") or "", used_tags)
         if m["title"]: kept.append(m)
         else: log("skip clip without a title", round(m["start"], 1))
     moments = kept
