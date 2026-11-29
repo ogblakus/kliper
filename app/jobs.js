@@ -4,7 +4,21 @@ const S=(()=>{try{return JSON.parse(localStorage.jobOpen||'{}')}catch(e){return 
 let JOBS={},ORDER=[],timer=null;
 function cp(b,t){navigator.clipboard.writeText(t).then(()=>{const o=b.textContent;b.textContent='Skopiowano';setTimeout(()=>b.textContent=o,1500)}).catch(()=>{prompt('Skopiuj:',t)})}
 const fmtT=s=>{s=Math.max(0,Math.round(s));return s>=60?Math.floor(s/60)+' min '+(s%60)+' s':s+' s'};
-const clipRating=sc=>{const n=Number(sc);return Number.isInteger(n)&&n>=1&&n<=10?n:Math.max(1,Math.min(10,Math.round(5+0.6*n)))};
+const clipRating=sc=>{const n=Number(sc);return Number.isInteger(n)&&n>=1&&n<=10?n:Math.max(1,Math.min(10,Math.round(4.8+0.32*n)))};
+function ytId(url){const s=String(url||'');const m=s.match(/[?&]v=([^&#]+)/)||s.match(/youtu\.be\/([^?&#]+)/)||s.match(/\/(?:shorts|embed)\/([^?&#]+)/);return m?decodeURIComponent(m[1]):''}
+function finderState(jobs, vid){
+ let best=null;
+ for(const j of jobs||[]){
+  if(!j||j.kind=='rerender') continue;
+  const v=j.video_id||ytId(j.url);
+  if(v!==vid) continue;
+  if(!best||(j.created||0)>=(best.created||0)) best=j;
+ }
+ if(!best) return {label:'Zrób klipy', busy:false, status:''};
+ const map={queued:['Dodano do kolejki',true],running:['W trakcie',true],done:['Sklipowano ✅',true],error:['Błąd ❌',false],cancelled:['Przerwane',false]};
+ const x=map[best.status]||['Dodano do kolejki',true];
+ return {label:x[0], busy:x[1], status:best.status, job:best.id};
+}
 const STEPS=['Pobieranie','Transkrypcja','Wybór momentów','Montaż'];
 function stepOf(j){const s=j.stage||'';return j.kind=='rerender'?3:s.startsWith('Montuję')?3:s.startsWith('Szukam')?2:s.startsWith('Transkrypcja')?1:0}
 let FIRST=null;function isOpen(id){return id in S?S[id]:FIRST==id}
@@ -52,6 +66,7 @@ function render(){const box=document.getElementById('jobs');
 async function load(){clearTimeout(timer);let js;
  try{const r=await fetch('/api/jobs');if(r.status==401)return location.reload();js=await r.json()}catch(e){timer=setTimeout(load,5000);return}
  JOBS={};ORDER=js.map(j=>(JOBS[j.id]=j).id);FIRST=(js.find(j=>j.status=='done'&&j.kind!='rerender'&&(j.clips||[]).length)||{}).id;render();
+ if(window.syncFinder) syncFinder();
  if(js.some(j=>j.status=='queued'||j.status=='running'))timer=setTimeout(load,3000)}
 document.getElementById('jobs').addEventListener('click',async e=>{const b=e.target.closest('[data-act]');if(!b)return;
  const el=b.closest('.job'),id=el.dataset.id,j=JOBS[id],a=b.dataset.act;if(!j)return;

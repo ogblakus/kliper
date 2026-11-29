@@ -217,22 +217,32 @@ function mvU(){{const x=+mvr.value,v=x<=0?0:Math.round(Math.pow(10,x)/(x>=6?1e5:
 if(localStorage.mvr)mvr.value=localStorage.mvr;mvU();
 function pop(x){{return '<span class=pop>'+x.stats.map(s=>`<span class=r><span>${{esc(s.k)}}</span><b class="${{s.ok===true?'g':s.ok===false?'m':''}}">${{esc(s.v)}}</b></span>`).join('')+'</span>'}}
 document.addEventListener('click',e=>{{const t=e.target.closest('.info');document.querySelectorAll('.info.open').forEach(x=>x!==t&&x.classList.remove('open'));if(t)t.classList.toggle('open')}});
+function paintFind(d){{FR=d.results||[];FC=d.clip;
+ try{{sessionStorage.clipperFind=JSON.stringify({{results:FR,clip:FC}})}}catch(e){{}}
+ fres.innerHTML=`<p class=st>${{FR.length}} wyników · przejrzano ${{d.found}} filmów, szczegóły ${{d.deep}} · ${{d.cached?'z pamięci podręcznej':(d.secs||0)+' s'}}</p>`+
+ ((d.errors||[]).length?'<div class=card style="border:1px solid #f66"><b>⚠️ Błędy wyszukiwania</b>'+d.errors.map(e=>'<p class=st style="word-break:break-word">'+esc(e)+'</p>').join('')+'<p class=st>Szczegóły: Clipper\\data\\finder.log · Ustawienia → Diagnostyka</p></div>':'')+(d.rights?'<p class=warn>'+esc(d.rights)+'</p>':'')+
+ (FR.length?'':'<div class=card>Brak wyników – zmniejsz minimum wyświetleń, wybierz 30 dni albo wyłącz filtr CC.</div>')+
+ FR.map((x,i)=>`<div class=card data-vid="${{esc(x.id)}}"><div class=res><a href="${{x.url}}" target=_blank><img src="${{x.thumb}}" loading=lazy alt=""></a><div>
+  <b>${{esc(x.title)}}</b><div class=st>${{esc(x.channel)}} · ${{x.views_h}} wyśw. · ${{ag(x.days)}} · ${{fd(x.duration)}}</div>
+  <p><span class=sc>ocena ${{x.score}}</span> <span class=info tabindex=0>statystyki${{pop(x)}}</span> ${{x.cc?'<span class=ccb>CC – bezpieczniejsze</span>':''}}</p></div></div>
+  <b>Dlaczego ten film</b><ul class=why>${{(x.why||[]).map(w=>'<li>'+esc(w)+'</li>').join('')}}</ul>
+  <button onclick="mk(this,${{i}})">Zrób klipy</button></div>`).join('');
+ syncFinder()}}
+function syncFinder(){{document.querySelectorAll('#fres [data-vid]').forEach(card=>{{const b=card.querySelector('button');if(!b)return;
+ const st=finderState(ORDER.map(id=>JOBS[id]), card.dataset.vid);b.textContent=st.label;b.disabled=!!st.busy}})}}
+window.syncFinder=syncFinder;
+function restoreFind(){{try{{const d=JSON.parse(sessionStorage.clipperFind||'null');if(!d||!d.results||!d.results.length)return;
+ paintFind({{results:d.results,clip:d.clip,found:d.results.length,deep:d.results.length,cached:true,secs:0,errors:[],rights:''}})}}catch(e){{}}}}
 document.getElementById('ff').onsubmit=async e=>{{e.preventDefault();const b=fb;b.disabled=true;const t0=Date.now();
  const tk=setInterval(()=>b.textContent='Szukam… '+Math.round((Date.now()-t0)/1000)+' s',500);fres.innerHTML='';
  try{{const r=await fetch('/api/find',{{method:'POST',body:new FormData(e.target)}});if(r.status==401)return location.reload();
-  const d=await r.json();if(!r.ok)throw new Error(d.detail||r.status);FR=d.results;FC=d.clip;
-  fres.innerHTML=`<p class=st>${{d.results.length}} wyników · przejrzano ${{d.found}} filmów, szczegóły ${{d.deep}} · ${{d.cached?'z pamięci podręcznej':d.secs+' s'}}</p>`+
-  ((d.errors||[]).length?'<div class=card style="border:1px solid #f66"><b>⚠️ Błędy wyszukiwania</b>'+d.errors.map(e=>'<p class=st style="word-break:break-word">'+esc(e)+'</p>').join('')+'<p class=st>Szczegóły: Clipper\\data\\finder.log · Ustawienia → Diagnostyka</p></div>':'')+(d.rights?'<p class=warn>'+esc(d.rights)+'</p>':'')+
-  (d.results.length?'':'<div class=card>Brak wyników – zmniejsz minimum wyświetleń, wybierz 30 dni albo wyłącz filtr CC.</div>')+
-  d.results.map((x,i)=>`<div class=card><div class=res><a href="${{x.url}}" target=_blank><img src="${{x.thumb}}" loading=lazy alt=""></a><div>
-   <b>${{esc(x.title)}}</b><div class=st>${{esc(x.channel)}} · ${{x.views_h}} wyśw. · ${{ag(x.days)}} · ${{fd(x.duration)}}</div>
-   <p><span class=sc>ocena ${{x.score}}</span> <span class=info tabindex=0>statystyki${{pop(x)}}</span> ${{x.cc?'<span class=ccb>CC – bezpieczniejsze</span>':''}}</p></div></div>
-   <b>Dlaczego ten film</b><ul class=why>${{x.why.map(w=>'<li>'+esc(w)+'</li>').join('')}}</ul>
-   <button onclick="mk(this,${{i}})">Zrób klipy</button></div>`).join('');
+  const d=await r.json();if(!r.ok)throw new Error(d.detail||r.status);paintFind(d);
  }}catch(err){{fres.innerHTML='<div class=card>❌ '+esc(err.message)+'</div>'}}finally{{clearInterval(tk);b.disabled=false;b.textContent='Szukaj'}}}};
 async function mk(b,i){{const x=FR[i];const f=new FormData();f.append('url',x.url);f.append('n',5);f.append('lang',ff.lang.value);if(FC){{f.append('cmin',FC[0]);f.append('cmax',FC[1])}}
  b.disabled=true;const r=await fetch('/api/jobs',{{method:'POST',body:f}});if(!r.ok){{b.disabled=false;alert('Błąd');return}}
- b.textContent='Dodano do kolejki — zobacz zakładkę Klipy';load()}}
+ const j=await r.json();const card=b.closest('[data-vid]');if(card&&j.id)card.dataset.job=j.id;
+ if(j&&j.id){{JOBS[j.id]=j;if(!ORDER.includes(j.id))ORDER.unshift(j.id)}}syncFinder();load()}}
+restoreFind();
 </script>"""
 
 @app.get("/api/settings")
@@ -310,6 +320,8 @@ def add_job(r: Request, url: str = Form(...), n: int = Form(5), lang: str = Form
     if not re.match(r"^https?://(www\.|m\.)?(youtube\.com|youtu\.be)/", url): raise HTTPException(400, "To nie wygląda na link YouTube.")
     if lang not in ("auto", "pl", "en"): lang = "auto"
     j = {"id": uuid.uuid4().hex[:10], "url": url, "n": max(1, min(int(n), 15)), "lang": lang, "status": "queued", "created": time.time()}
+    mvid = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{6,})", url)
+    if mvid: j["video_id"] = mvid.group(1)
     if 10 <= cmin < cmax <= 120: j.update(min=cmin, max=cmax)
     jobs.append(j); save(); q.put(j["id"]); return j
 

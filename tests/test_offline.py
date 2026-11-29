@@ -77,7 +77,8 @@ def test_autosub_prefers_requested_lang():
 
 
 def test_clip_rating_values():
-    for sc, want in ((-1.8, 4), (1.75, 6), (9, 10)):
+    # 9 used to clamp to 10 (5 + 0.6*9). A single raw 9 is only an 8; 10 needs a much stronger raw.
+    for sc, want in ((-1.8, 4), (1.75, 5), (9, 8)):
         got = clip_rating(sc)
         print(f"  clip_rating({sc}) == {got}")
         assert got == want
@@ -528,7 +529,8 @@ def test_numbers_stay_in_speech():
     assert "back in" in cleaned and not cleaned.lower().startswith("back in what")
     title = clip_title([raw], "en")
     print(f"  title -> {title!r}")
-    assert "2008" in title or "$200" in title
+    # The payoff clause is the complete thought; the year stays in the speech, the result stays in the title.
+    assert "2008" in title or "$200" in title or "$10" in title
     assert "10" in title or "billion" in title
     pl = clip_title(["Każde 10 przesyłek idzie dzisiaj osobno."], "pl")
     print(f"  pl -> {pl!r}")
@@ -820,7 +822,7 @@ const src = fs.readFileSync(process.argv[1], 'utf8');
 const m = src.match(/const clipRating=sc=>\{[\s\S]*?\};/);
 if (!m) throw new Error('clipRating not found');
 const clipRating = new Function(m[0] + '\nreturn clipRating;')();
-const cases = [[-1.8, 4], [1.75, 6], [8.9, 10], [9, 9], [6, 6], [7.24, 9], [-0.58, 5]];
+const cases = [[-1.8, 4], [1.75, 5], [8.9, 8], [9, 9], [6, 6], [7.24, 7], [-0.58, 5]];
 for (const [sc, want] of cases) {
   const got = clipRating(sc);
   if (got !== want) throw new Error(sc + ' -> ' + got + ' expected ' + want);
@@ -828,6 +830,180 @@ for (const [sc, want] of cases) {
 }
 """
     r = subprocess.run([node, "-e", script, str(ROOT / "app" / "jobs.js")], capture_output=True, text=True)
+    print(r.stdout, end="")
+    if r.returncode:
+        print(r.stderr)
+        raise SystemExit(r.returncode)
+
+
+def test_scores_spread_for_mixed_windows():
+    """A hot heatmap used to push every kept clip to 10. Mixed windows must spread, and a weak one stays low."""
+    import numpy as np
+    filler = " ".join(f"tok{i}x about this story today friends" for i in range(8))
+    blocks = [
+        f"What good is security if you can see the whole room and the secret truth about money {filler}",
+        f"The jacket cost five dollars and nobody tells you how clothes change the room {filler}",
+        f"Back in 2008 that investment returned around ten billion dollars later on {filler}",
+        f"and table chair paper morning coffee window garden pencil notebook quietly {filler}",
+        f"Why does nobody tell you the secret about fear and what actually changed {filler}",
+    ]
+    words, t = [], 8.0
+    for text in blocks:
+        bits = text.split()
+        bits[-1] = bits[-1] + "."
+        for w in bits:
+            words.append(word(w, round(t, 3), round(t + 0.18, 3)))
+            t += 0.42
+        t += 0.8
+    heat = [{"start_time": i * 10, "end_time": i * 10 + 10, "value": 0.95} for i in range(int(t / 10) + 3)]
+    moments = find_moments(words, "en", np.zeros(int(t / 0.5) + 40), 0.5, heat, n=5, dmin=20, dmax=60)
+    scores = [m["score"] for m in moments]
+    print(f"  scores {scores}")
+    for m in moments:
+        print(f"   {m['score']} raw={m['score_raw']} {m['text'][:56]}")
+    assert len(moments) >= 4, len(moments)
+    assert max(scores) - min(scores) >= 2, scores
+    assert len(set(scores)) >= 3, scores
+    assert not all(s == 10 for s in scores), scores
+    weak = [m for m in moments if "table chair" in m["text"].lower() or "pencil" in m["text"].lower()]
+    assert weak and weak[0]["score"] <= 7, weak
+    assert weak[0]["score"] < max(scores)
+
+
+def test_polish_breaths_still_make_five_clips():
+    """A 2s breath between short Polish clauses used to count as a new topic, so only two clips survived."""
+    import numpy as np
+    words, t = [], 6.0
+    # Five answers. Inside an answer the clauses are ~8s with a 2s breath (over the old 1.5s cut).
+    # Answers themselves are 5s apart, so they stay separate clips.
+    for g in range(5):
+        for c in range(3):
+            bits = [f"temat{g}x"] + [f"w{g}_{c}_{k}" for k in range(18)]
+            bits[-1] += "."
+            for w in bits:
+                words.append(word(w, round(t, 3), round(t + 0.16, 3)))
+                t += 0.38
+            t += 2.0
+        t += 3.0
+    moments = find_moments(words, "pl", np.zeros(int(t / 0.5) + 40), 0.5, None, n=5, dmin=20, dmax=32)
+    print(f"  polish clips {len(moments)} dur={words[-1]['e']:.0f}s")
+    for m in moments:
+        print(f"   {m['start']:.0f}-{m['end']:.0f} {m['title'][:64]}")
+    assert len(moments) == 5, [m["title"] for m in moments]
+
+
+def test_titles_are_complete_thoughts():
+    samples = [
+        (["Na przykład kurtka za 500 zł nie miała w rzeczywistości widocznego nadruku na plecach.",
+          "Ludzie i tak ją kupowali bo zdjęcie w sklepie wyglądało porządnie."], "pl"),
+        (["You know, success sometimes, like, it makes you treat people worse than they treated you before."], "en"),
+        (["If Will invested the $200K back in 2008, what would it have been worth today?"], "en"),
+    ]
+    bad_end = {"widocznego", "people", "worth"}
+    for parts, lang in samples:
+        title = clip_title(parts, lang)
+        print(f"  {lang} {title!r}")
+        assert title
+        assert not title.lower().startswith("na przykład")
+        assert not title.lower().startswith("you know")
+        assert " like," not in title.lower() and not title.lower().startswith("like,")
+        assert _end_word(title) not in bad_end
+        assert _end_word(title) not in _DANGLING_END or _end_word(title) == "one"
+    jacket = clip_title(["Na przykład kurtka za 500 zł nie miała w rzeczywistości widocznego nadruku na plecach."], "pl")
+    print(f"  jacket-only {jacket!r}")
+    assert jacket and _end_word(jacket) != "widocznego" and not jacket.lower().startswith("na przykład")
+    assert "nadruku" in jacket.lower() or "plecach" in jacket.lower() or "kupowali" in jacket.lower()
+    will = clip_title(["If Will invested the $200K back in 2008, what would it have been worth today?"], "en")
+    assert "today" in will.lower() and _end_word(will) != "worth"
+    success = clip_title(["You know, success sometimes, like, it makes you treat people worse than they treated you before."], "en")
+    assert "before" in success.lower() and "worse" in success.lower()
+
+
+def test_hashtags_drop_junk_and_title_case():
+    from main import _hashtags, _video_topic
+    text = "Jasona jasona need need shit shit 10 przykład strony nadruku nadruku prostutek prostutek."
+    tags = [t.lower() for t in _hashtags(text, "pl", "Lives in Hotels")]
+    print(f"  junk {tags} topic={_video_topic('Lives in Hotels')!r}")
+    assert _video_topic("Lives in Hotels") == ""
+    for bad in ("#lives", "#hotels", "#jasona", "#need", "#shit", "#10", "#przykład", "#strony", "#nadruku", "#prostutek"):
+        assert bad not in tags, bad
+    assert "gta6" in _video_topic("Fatalna premiera GTA 6") or _video_topic("Fatalna premiera GTA 6") == "gta6"
+
+
+def test_crop_path_stays_on_one_face():
+    import numpy as np
+    from main import build_crop_path
+    W, fps, cw = 1920, 25, 606
+    nframes = int(8 * fps)
+
+    def samples(spec, step=0.2):
+        """spec: list of (t0, t1, faces) with faces = [(cx, size), ...]."""
+        out, t = [], 0.0
+        while t <= 8.0 + 1e-6:
+            faces = []
+            for a, b, fs in spec:
+                if a - 1e-6 <= t <= b + 1e-6:
+                    faces = fs
+            out.append((round(t, 3), list(faces)))
+            t += step
+        return out
+
+    left, right = [(420.0, 20000.0)], [(1500.0, 9000.0)]
+    # Both people visible the whole time. The larger one wins; the path is not the midpoint.
+    both = samples([(0, 8, left + right)])
+    path, present = build_crop_path(both, nframes, fps, W, cw)
+    center = path + cw / 2
+    print(f"  two faces mean center {center.mean():.0f} present {present.mean():.2f}")
+    assert center.mean() < 700, center.mean()
+    assert present.mean() > 0.9
+    # A one-second miss must not fall back to the frame centre.
+    gappy = samples([(0, 2.0, left), (3.2, 8, left)])
+    path2, present2 = build_crop_path(gappy, nframes, fps, W, cw)
+    mid = path2[int(2.6 * fps):int(3.0 * fps)]
+    print(f"  gap hold center {(mid + cw / 2).mean():.0f} present {present2[int(2.6 * fps):int(3.0 * fps)].mean():.2f}")
+    assert present2[int(2.6 * fps):int(3.0 * fps)].all()
+    assert (mid + cw / 2).mean() < 700
+    # Left speaker, then only the right one. The crop moves across, it does not sit between them.
+    turn = samples([(0, 3.0, left), (3.2, 8, right)])
+    path3, _p3 = build_crop_path(turn, nframes, fps, W, cw)
+    c3 = path3 + cw / 2
+    early, late = c3[:int(1.5 * fps)].mean(), c3[int(6.2 * fps):].mean()
+    print(f"  switch early {early:.0f} late {late:.0f}")
+    assert early < 700 and late > 1200
+
+
+def test_finder_status_from_jobs():
+    node = shutil.which("node")
+    if not node:
+        print("  node missing, skipped finder status")
+        return
+    script = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const m = src.match(/function finderState\(jobs, vid\)\{[\s\S]*?\n\}/);
+const y = src.match(/function ytId\(url\)\{[\s\S]*?\}/);
+if (!m || !y) throw new Error('finderState not found');
+const finderState = new Function(y[0] + '\n' + m[0] + '\nreturn finderState;')();
+const vid = 'sGuAxB7BWK8';
+const jobs = [
+  {id:'old', url:'https://www.youtube.com/watch?v='+vid, video_id:vid, status:'done', created:1, kind:'rerender'},
+  {id:'a', url:'https://www.youtube.com/watch?v='+vid, status:'queued', created:2},
+  {id:'b', url:'https://youtu.be/'+vid, video_id:vid, status:'done', created:5},
+  {id:'c', url:'https://www.youtube.com/watch?v=other', video_id:'other', status:'error', created:9},
+];
+const done = finderState(jobs, vid);
+if (!done.label.includes('Sklipowano') || done.status !== 'done' || done.job !== 'b') throw new Error(JSON.stringify(done));
+const run = finderState([{id:'r', url:'https://www.youtube.com/watch?v='+vid, status:'running', created:3}], vid);
+if (run.label !== 'W trakcie' || !run.busy) throw new Error(JSON.stringify(run));
+const err = finderState(jobs, 'other');
+if (!err.label.includes('Błąd') || err.busy) throw new Error(JSON.stringify(err));
+const none = finderState(jobs, 'missing');
+if (none.label !== 'Zrób klipy' || none.busy) throw new Error(JSON.stringify(none));
+const page = fs.readFileSync(process.argv[2], 'utf8');
+if (!page.includes('data-vid') || !page.includes('syncFinder') || !page.includes('clipperFind')) throw new Error('finder page is not wired');
+console.log('  finder', done.label, '|', run.label, '|', err.label);
+"""
+    r = subprocess.run([node, "-e", script, str(ROOT / "app" / "jobs.js"), str(ROOT / "app" / "app.py")], capture_output=True, text=True)
     print(r.stdout, end="")
     if r.returncode:
         print(r.stderr)
