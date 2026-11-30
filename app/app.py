@@ -218,8 +218,9 @@ if(localStorage.mvr)mvr.value=localStorage.mvr;mvU();
 function pop(x){{return '<span class=pop>'+x.stats.map(s=>`<span class=r><span>${{esc(s.k)}}</span><b class="${{s.ok===true?'g':s.ok===false?'m':''}}">${{esc(s.v)}}</b></span>`).join('')+'</span>'}}
 document.addEventListener('click',e=>{{const t=e.target.closest('.info');document.querySelectorAll('.info.open').forEach(x=>x!==t&&x.classList.remove('open'));if(t)t.classList.toggle('open')}});
 function paintFind(d){{FR=d.results||[];FC=d.clip;
- try{{sessionStorage.clipperFind=JSON.stringify({{results:FR,clip:FC}})}}catch(e){{}}
+ try{{sessionStorage.clipperFind=JSON.stringify({{results:FR,clip:FC,note:d.note||''}})}}catch(e){{}}
  fres.innerHTML=`<p class=st>${{FR.length}} wyników · przejrzano ${{d.found}} filmów, szczegóły ${{d.deep}} · ${{d.cached?'z pamięci podręcznej':(d.secs||0)+' s'}}</p>`+
+ (d.note?'<p class=warn>'+esc(d.note)+'</p>':'')+
  ((d.errors||[]).length?'<div class=card style="border:1px solid #f66"><b>⚠️ Błędy wyszukiwania</b>'+d.errors.map(e=>'<p class=st style="word-break:break-word">'+esc(e)+'</p>').join('')+'<p class=st>Szczegóły: Clipper\\data\\finder.log · Ustawienia → Diagnostyka</p></div>':'')+(d.rights?'<p class=warn>'+esc(d.rights)+'</p>':'')+
  (FR.length?'':'<div class=card>Brak wyników – zmniejsz minimum wyświetleń, wybierz 30 dni albo wyłącz filtr CC.</div>')+
  FR.map((x,i)=>`<div class=card data-vid="${{esc(x.id)}}"><div class=res><a href="${{x.url}}" target=_blank><img src="${{x.thumb}}" loading=lazy alt=""></a><div>
@@ -232,7 +233,7 @@ function syncFinder(){{document.querySelectorAll('#fres [data-vid]').forEach(car
  const st=finderState(ORDER.map(id=>JOBS[id]), card.dataset.vid);b.textContent=st.label;b.disabled=!!st.busy}})}}
 window.syncFinder=syncFinder;
 function restoreFind(){{try{{const d=JSON.parse(sessionStorage.clipperFind||'null');if(!d||!d.results||!d.results.length)return;
- paintFind({{results:d.results,clip:d.clip,found:d.results.length,deep:d.results.length,cached:true,secs:0,errors:[],rights:''}})}}catch(e){{}}}}
+ paintFind({{results:d.results,clip:d.clip,note:d.note||'',found:d.results.length,deep:d.results.length,cached:true,secs:0,errors:[],rights:''}})}}catch(e){{}}}}
 document.getElementById('ff').onsubmit=async e=>{{e.preventDefault();const b=fb;b.disabled=true;const t0=Date.now();
  const tk=setInterval(()=>b.textContent='Szukam… '+Math.round((Date.now()-t0)/1000)+' s',500);fres.innerHTML='';
  try{{const r=await fetch('/api/find',{{method:'POST',body:new FormData(e.target)}});if(r.status==401)return location.reload();
