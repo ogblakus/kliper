@@ -30,6 +30,13 @@ PRESETS = {
 RIGHTS_MSG = "⚖️ Materiały z filmów, seriali i bajek są zwykle chronione prawem autorskim. Odpowiadasz za posiadanie praw/zgody na ich użycie."
 # Old niche keys that settings or a saved form may still send.
 PRESET_ALIAS = {"podcast_en": "podcasty"}
+# Typed topics that are the same word in Polish and English. Values are real search phrases.
+TOPIC_QUERIES = {
+    "humor": {
+        "pl": ["humor", "śmieszne", "kabaret", "stand-up po polsku"],
+        "en": ["humor", "funny", "comedy", "stand-up comedy"],
+    },
+}
 
 def preset_cfg(key):
     return PRESETS.get(PRESET_ALIAS.get(key, key), {})
@@ -38,6 +45,27 @@ def rights_text(preset, topic=""):
     r = preset_cfg(preset).get("rights")
     if not r or str(topic or "").strip(): return ""
     return r if isinstance(r, str) else RIGHTS_MSG
+
+def build_queries(topic="", preset="", lang="pl"):
+    """Search phrases in the requested language. A typed topic is not sent through as-is."""
+    lang = "en" if lang == "en" else "pl"
+    topic = (topic or "").strip()
+    if not topic:
+        return list((preset_cfg(preset) or PRESETS["podcasty"])[lang])
+    mapped = TOPIC_QUERIES.get(topic.casefold())
+    if mapped:
+        return list(mapped[lang])
+    key = topic.casefold()
+    for k, v in PRESETS.items():
+        if key == k or key == str(v.get("label") or "").casefold():
+            qs = list(v[lang])
+            return qs if topic in qs else [topic, *qs][:6]
+    if lang == "pl":
+        return [topic] if "po polsku" in key else [topic, f"{topic} po polsku"]
+    if text_lang(topic) == "pl":
+        return [topic, f"{topic} english"]
+    return [topic]
+
 LONGFORM = re.compile(r"podcast|wywiad|rozmow|interview|odc\.|ep\.|episode|#\d+|gość|guest|q&a|live", re.I)
 
 def _sp(age, dur, cc, by_views=True):
@@ -65,7 +93,7 @@ BOT = {"hit": False}
 NOWIN = {"creationflags": 0x08000000} if os.name == "nt" else {}  # CREATE_NO_WINDOW
 
 LOG_F = ROOT / "data" / "finder.log"
-HL = {"v": "pl"}  # metadata language (YouTube auto-translates titles to the client language otherwise)
+HL = {"v": "pl"}  # search locale only; watch pages keep the video's own title so language detection stays honest
 ERRORS = []  # errors of the current search, shown in UI
 
 def flog(*a):
@@ -93,30 +121,43 @@ def _entries(out):
     try: return json.loads(out).get("entries") or []
     except Exception as e: flog("bad json", repr(e), out[:200]); return []
 
+def _locale(lang):
+    """hl/gl for Polish or English. yt-dlp applies hl as youtube:lang (innertube client)."""
+    return ("pl", "PL") if lang == "pl" else ("en", "US")
+
+def _results_url(q, age, dur, cc, lang):
+    hl, gl = _locale(lang)
+    return "https://www.youtube.com/results?" + urllib.parse.urlencode(
+        {"search_query": q, "sp": _sp(age, dur, cc, lang == "en"), "hl": hl, "gl": gl})
+
 def _flat(q, age, dur, cc, n):
-    # 1) YouTube search page with filters (date, duration, CC) via sp=
-    url = "https://www.youtube.com/results?" + urllib.parse.urlencode({"search_query": q, "sp": _sp(age, dur, cc, HL["v"] == "en")})
-    rc, out, err = ytdlp(["--extractor-args", "youtube:lang=en", "--flat-playlist", "-J", "--playlist-end", str(n), url], 90)
+    # 1) YouTube search page with filters (date, duration, CC) via sp=, in the search locale.
+    # yt-dlp's search extractor reads search_query and sp; hl is also sent as youtube:lang.
+    hl, _gl = _locale(HL["v"])
+    ea = ["--extractor-args", f"youtube:lang={hl}"]
+    url = _results_url(q, age, dur, cc, HL["v"])
+    rc, out, err = ytdlp([*ea, "--flat-playlist", "-J", "--playlist-end", str(n), url], 90)
     E = _entries(out) if rc == 0 else []
     if not E:  # 2) plain ytsearch (no filters; age is checked later on deep metadata)
-        rc, out, err2 = ytdlp(["--extractor-args", "youtube:lang=en", "--flat-playlist", "-J", f"ytsearch{n}:{q}"], 90)
+        rc, out, err2 = ytdlp([*ea, "--flat-playlist", "-J", f"ytsearch{n}:{q}"], 90)
         E = _entries(out) if rc == 0 else []
         if not E and (err or err2): ERRORS.append(f"Wyszukiwanie „{q}”: {explain(err2 or err)}")
     for i, e in enumerate(E): e["_rank"] = i
-    flog(f"flat q={q!r} dur={dur} -> {len(E)}")
+    flog(f"flat q={q!r} dur={dur} hl={hl} -> {len(E)}")
     return E
 
 def _deep(vid):
     last = ""
     if BOT["hit"]: return None  # whole IP is bot-checked: don't waste time, use search data
     for cl in ["default", "tv", "web_safari", "android_vr"]:
-        ea = ["--extractor-args", f"youtube:lang={HL['v']}" + ("" if cl == "default" else f";player_client={cl}")]
+        # No youtube:lang here: that asks yt-dlp for translated titles, which hides the real language.
+        ea = [] if cl == "default" else ["--extractor-args", f"youtube:player_client={cl}"]
         rc, out, err = ytdlp([*ea, "-J", "--no-playlist", "--skip-download", "--ignore-no-formats-error",
                               f"https://www.youtube.com/watch?v={vid}"], 60)
         if rc == 0:
             try:
                 d = json.loads(out)
-                return {k: d.get(k) for k in ["id", "title", "channel", "duration", "view_count", "like_count", "comment_count",
+                return {k: d.get(k) for k in ["id", "title", "channel", "description", "duration", "view_count", "like_count", "comment_count",
                                               "channel_follower_count", "upload_date", "timestamp", "license", "heatmap", "thumbnail", "language"]}
             except Exception as e: err = repr(e)
         last = err
@@ -143,7 +184,8 @@ def _pre(e, age=7):
     if 600 <= d <= 7200: s += 1.5
     elif d > 7200: s += 0.3
     if LONGFORM.search(e.get("title") or ""): s += 0.8
-    if HL["v"] == "pl" and not PLW.search(e.get("title") or ""): s -= 3  # prefer Polish titles for PL search
+    code = meta_lang(e)
+    if code and code != HL["v"]: s -= 3  # a confident other language stays under the search language
     days = _flat_days(e)
     if days is not None:  # same curve as _score; weight stays under the PL-title penalty so fresh videos can enter the top 15
         s += _lin(-days, -float(age), -0.3) * 3
@@ -210,12 +252,67 @@ def _score(d, age):
             "score": round(score), "why": why[:3] or ["solidne wyniki w swojej niszy"], "lang": d.get("language"),
             "stats": [{"k": k, "v": x, "ok": ok} for k, x, ok in st], "clips_est": nclips}
 
-PLW = re.compile(r"[ąćęłńóśźż]|\b(i|w|na|nie|jest|się|jak|czy|co|o|z|po|polsk\w*)\b", re.I)
-def _lang_ok(r, lang):
-    l = (r.get("lang") or "")[:2]
-    if l: return l == lang
-    if lang == "en": return not re.search(r"[ąćęłńśźż]", r["title"] or "", re.I)
-    return bool(PLW.search(r["title"] or ""))
+# One-letter words and "to"/"do"/"on" are shared with English, so they are not signals.
+_PL_DIA = frozenset("ąćęłńóśźż")
+_PL_STOP = frozenset("nie się że jest jak ale czy dla już tylko tego tej oraz przez bardzo może być gdy który która które którego której jego jej tym też sobie mnie więc jednak kiedy gdzie tutaj tam wszystko kto dlaczego jestem jesteś są została został jeszcze żeby jeśli albo niż przy przed pod nad bez zawsze nigdy teraz dzisiaj dziś coś ktoś naprawdę była było były był można trzeba wiem wiesz mają miał miała dlatego ponieważ czyli bądź tych nasz nasza nasze naszym naszej będzie będą proszę dziękuję na od za ze co".split())
+_EN_STOP = frozenset("the and you your with this that from they them what when where have has was were are for not but can will just about into than then been would could there here how why who which their our my because really very its of is it we he she his her if so be these those over after before also more most other such only too him had having being through during without between against dont doesnt didnt cant wont isnt arent wasnt werent youre theyre thats whats heres theres ive youve theyve im".split())
+_WORD = re.compile(r"[a-ząćęłńóśźż]+(?:-[a-ząćęłńóśźż]+)*", re.I)
+_POLSK = re.compile(r"\bpolsk\w*", re.I)
+_LANG_SKIP = {"", "und", "zxx", "mul", "none", "null", "unknown", "xx"}
+
+def _stats(text):
+    low = (text or "").lower().replace("’", "").replace("'", "").replace("`", "")
+    letters = [c for c in low if c.isalpha()]
+    dia = sum(c in _PL_DIA for c in letters)
+    words = _WORD.findall(low)
+    pl = sum(w in _PL_STOP for w in words) + (2 if _POLSK.search(low) else 0)
+    en = sum(w in _EN_STOP for w in words)
+    return pl, en, dia, len(letters), len(words)
+
+def _decide(pl, en, dia, nlet, nwords):
+    """'pl', 'en', or None. None means not confident."""
+    if nlet < 2: return None
+    ratio = dia / nlet
+    if dia >= 1 and en == 0 and (ratio >= 0.02 or pl >= 1 or dia >= 2): return "pl"
+    if ratio >= 0.03 and pl >= en: return "pl"
+    if pl >= 2 and pl > en: return "pl"
+    if pl >= 1 and dia >= 1 and pl >= en: return "pl"
+    if en >= 2 and en > pl and ratio < 0.02: return "en"
+    if en >= 1 and pl == 0 and dia == 0 and nwords >= 2: return "en"
+    if pl >= 1 and en == 0 and nwords >= 3: return "pl"
+    return None
+
+def text_lang(title, description="", channel=""):
+    """Cheap pl/en detector: Polish diacritic ratio and stopwords, title weighted over the description."""
+    raw = [_stats(title), _stats(channel), _stats(description)]
+    hit = _decide(*raw[0])
+    if hit: return hit
+    pl = en = dia = nlet = nwords = 0
+    for w, (p, e, d, nl, nw) in zip((3, 2, 1), raw):
+        pl += w * min(p, 4); en += w * min(e, 4); dia += d; nlet += nl; nwords += nw
+    return _decide(pl, en, dia, nlet, nwords)
+
+def meta_lang(d):
+    """yt-dlp 'language' when it is a real code, else title + description + channel."""
+    raw = d.get("language")
+    if raw is None: raw = d.get("lang")
+    code = str(raw or "").replace("_", "-").split("-")[0].lower().strip()
+    if code not in _LANG_SKIP: return code
+    return text_lang(d.get("title"), d.get("description"), d.get("channel") or d.get("uploader") or "")
+
+def select_by_lang(rows, lang, limit=15):
+    """Drop a confident other language. Unknowns fill the list only after matches, and only up to limit."""
+    lang = "en" if lang == "en" else "pl"
+    yes, unk = [], []
+    for r in rows:
+        code = meta_lang(r)
+        if code == lang: yes.append(r)
+        elif not code: unk.append(r)
+    yes.sort(key=lambda r: -r.get("score", 0))
+    unk.sort(key=lambda r: -r.get("score", 0))
+    limit = max(0, int(limit))
+    yes = yes[:limit]
+    return yes + unk[:limit - len(yes)]
 
 def _load():
     try: return json.loads(CACHE_F.read_text(encoding="utf-8"))
@@ -224,7 +321,7 @@ def _load():
 def search(topic="", preset="", lang="pl", age=7, cc=False, top=15, min_views=20000):
     lang = "en" if lang == "en" else "pl"; age = 7 if int(age) <= 7 else (30 if int(age) <= 30 else 365)
     mv = max(0, int(min_views or 0))
-    queries = [topic.strip()] if topic.strip() else (preset_cfg(preset) or PRESETS["podcasty"])[lang]
+    queries = build_queries(topic, preset, lang)
     key = json.dumps([queries, lang, age, bool(cc), mv], ensure_ascii=False)
     with _lock: c = _load()
     if key in c and time.time() - c[key]["t"] < TTL and c[key]["r"].get("results"): return {**c[key]["r"], "cached": True}
@@ -238,19 +335,22 @@ def search(topic="", preset="", lang="pl", age=7, cc=False, top=15, min_views=20
                and (e.get("view_count") is None or e["view_count"] >= mv * 0.7): seen[e["id"]] = e  # min views (flat counts are approximate)
     cands = sorted(seen.values(), key=lambda e: _pre(e, age), reverse=True)[:top]
     with ThreadPoolExecutor(6 if (os.cpu_count() or 4) >= 8 else 3) as ex: dl = list(ex.map(lambda e: _deep(e["id"]), cands))
-    for e, d in zip(cands, dl):  # keep original search title (detail fetch may return auto-translated titles)
-        if d and e.get("title") and not d.get("title"): d["title"] = e["title"]  # deep uses hl=<search lang> -> original titles
+    for e, d in zip(cands, dl):  # primary title from the watch page; search title only if that one is missing
+        if d and e.get("title") and not d.get("title"): d["title"] = e["title"]
     deep = [d for d in dl if d]
     # if details failed, still show the video using search data (marked)
-    allv = deep + [{"id": e["id"], "title": e.get("title"), "channel": e.get("channel"), "duration": e.get("duration"),
+    allv = deep + [{"id": e["id"], "title": e.get("title"), "channel": e.get("channel") or e.get("uploader"),
+                    "description": e.get("description"), "language": e.get("language"), "duration": e.get("duration"),
                     "view_count": e.get("view_count"), "_flat": True} for e, d in zip(cands, dl) if not d]
     res = [_score(d, age) for d in allv]
     for r, d in zip(res, allv):
         if d.get("_flat"): r["why"].append("(brak szczegółów – ocena tylko z wyników wyszukiwania)")
+        if d.get("description"): r["description"] = d["description"]
     res = [r for r in res if r["views"] >= mv]  # server-side min-views filter
-    strict = [r for r in res if r["days"] <= age + 1.5 and (r["cc"] or not cc) and _lang_ok(r, lang)]
-    res = strict if strict else [r for r in res if r["cc"] or not cc]  # never hide everything because of filters
-    res.sort(key=lambda r: -r["score"])
+    pool = [r for r in res if r["days"] <= age + 1.5 and (r["cc"] or not cc)]
+    if not pool: pool = [r for r in res if r["cc"] or not cc]  # age can relax; language cannot
+    res = select_by_lang(pool, lang, top)
+    for r in res: r.pop("description", None)
     out = {"results": res, "found": len(seen), "deep": len(deep), "secs": round(time.time() - t0, 1), "queries": queries, "t": time.time(),
            "errors": list(dict.fromkeys(ERRORS))[:5]}
     flog(f"done found={len(seen)} deep={len(deep)} results={len(res)} errors={len(ERRORS)} in {out['secs']}s")
