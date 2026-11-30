@@ -130,20 +130,26 @@ def _results_url(q, age, dur, cc, lang):
     return "https://www.youtube.com/results?" + urllib.parse.urlencode(
         {"search_query": q, "sp": _sp(age, dur, cc, lang == "en"), "hl": hl, "gl": gl})
 
+def _flat_cmd(q, age, dur, cc, n, lang):
+    """yt-dlp args for one search page.
+
+    Do not pass youtube:lang=pl. That locale makes yt-dlp read a Polish grouped view count
+    ("40 756", "1 177 855") as the first number only (40, 1), and the 20k filter then drops everyone.
+    hl/gl stay on the URL. The watch page (no youtube:lang) keeps the original title for the language check.
+    """
+    return ["--flat-playlist", "-J", "--playlist-end", str(n), _results_url(q, age, dur, cc, lang)]
+
 def _flat(q, age, dur, cc, n):
-    # 1) YouTube search page with filters (date, duration, CC) via sp=, in the search locale.
-    # yt-dlp's search extractor reads search_query and sp; hl is also sent as youtube:lang.
-    hl, _gl = _locale(HL["v"])
-    ea = ["--extractor-args", f"youtube:lang={hl}"]
-    url = _results_url(q, age, dur, cc, HL["v"])
-    rc, out, err = ytdlp([*ea, "--flat-playlist", "-J", "--playlist-end", str(n), url], 90)
+    # 1) YouTube search page with filters (date, duration, CC) via sp=
+    cmd = _flat_cmd(q, age, dur, cc, n, HL["v"])
+    rc, out, err = ytdlp(cmd, 90)
     E = _entries(out) if rc == 0 else []
     if not E:  # 2) plain ytsearch (no filters; age is checked later on deep metadata)
-        rc, out, err2 = ytdlp([*ea, "--flat-playlist", "-J", f"ytsearch{n}:{q}"], 90)
+        rc, out, err2 = ytdlp(["--flat-playlist", "-J", f"ytsearch{n}:{q}"], 90)
         E = _entries(out) if rc == 0 else []
         if not E and (err or err2): ERRORS.append(f"Wyszukiwanie „{q}”: {explain(err2 or err)}")
     for i, e in enumerate(E): e["_rank"] = i
-    flog(f"flat q={q!r} dur={dur} hl={hl} -> {len(E)}")
+    flog(f"flat q={q!r} dur={dur} hl={HL['v']} -> {len(E)}")
     return E
 
 def _deep(vid):
@@ -314,31 +320,61 @@ def select_by_lang(rows, lang, limit=15):
     yes = yes[:limit]
     return yes + unk[:limit - len(yes)]
 
+PL_TARGET = 8  # healthy Polish list; below this we widen age, then lower the view floor
+
+def _attempts(lang, age, mv):
+    """(age, min_views, note) tried in order. English stays on the user's filters."""
+    age = 7 if int(age) <= 7 else (30 if int(age) <= 30 else 365)
+    mv = max(0, int(mv or 0))
+    if lang != "pl":
+        return [(age, mv, "")]
+    steps = [(age, mv, "")]
+    def add(a, v, note):
+        if (a, v) not in [(s[0], s[1]) for s in steps]:
+            steps.append((a, v, note))
+    if age < 30:
+        add(30, mv, "Mało polskich filmów z ostatnich 7 dni — pokazuję też z ostatnich 30 dni.")
+    if age < 365:
+        add(365, mv, "Mało polskich filmów z ostatniego miesiąca — pokazuję też z ostatniego roku.")
+    if mv > 5000:
+        add(steps[-1][0], 5000, "Za mało polskich filmów — obniżam minimum wyświetleń do 5 tys.")
+    if steps[-1][1] > 0:
+        add(steps[-1][0], 0, "Za mało polskich filmów — pokazuję też filmy poniżej progu wyświetleń.")
+    return steps
+
+def _candidates(entries, lang, limit):
+    """Entries already sorted by _pre. For Polish, open Polish and unknown titles first and skip confident English ones."""
+    if lang != "pl":
+        return entries[:limit]
+    pl, unk = [], []
+    for e in entries:
+        code = meta_lang(e)
+        if code == "pl": pl.append(e)
+        elif not code: unk.append(e)
+    return (pl + unk)[:limit]
+
 def _load():
     try: return json.loads(CACHE_F.read_text(encoding="utf-8"))
     except Exception: return {}
 
-def search(topic="", preset="", lang="pl", age=7, cc=False, top=15, min_views=20000):
-    lang = "en" if lang == "en" else "pl"; age = 7 if int(age) <= 7 else (30 if int(age) <= 30 else 365)
-    mv = max(0, int(min_views or 0))
-    queries = build_queries(topic, preset, lang)
-    key = json.dumps([queries, lang, age, bool(cc), mv], ensure_ascii=False)
-    with _lock: c = _load()
-    if key in c and time.time() - c[key]["t"] < TTL and c[key]["r"].get("results"): return {**c[key]["r"], "cached": True}
-    t0 = time.time(); ERRORS.clear(); BOT["hit"] = False; HL["v"] = lang; flog("search", queries, lang, age, cc)
+def _pass(queries, lang, age, cc, mv, deep_n, skip):
+    """One search at this age and view floor. Watch-page titles decide the language, not the search snippet."""
+    HL["v"] = lang
+    flog("search", queries, lang, age, cc, mv)
     jobs = [(q, 2, 30) for q in queries] + [(q, 3, 12) for q in queries]  # >20 min and 4-20 min
     with ThreadPoolExecutor(4) as ex: lists = list(ex.map(lambda a: _flat(a[0], age, a[1], cc, a[2]), jobs))
     seen = {}
     for L in lists:
         for e in L:
             if e.get("id") and e["id"] not in seen and (e.get("duration") or 0) >= 300 \
-               and (e.get("view_count") is None or e["view_count"] >= mv * 0.7): seen[e["id"]] = e  # min views (flat counts are approximate)
-    cands = sorted(seen.values(), key=lambda e: _pre(e, age), reverse=True)[:top]
+               and (e.get("view_count") is None or e["view_count"] >= mv * 0.7): seen[e["id"]] = e
+    ordered = [e for e in sorted(seen.values(), key=lambda e: _pre(e, age), reverse=True) if e["id"] not in skip]
+    cands = _candidates(ordered, lang, deep_n)
+    for e in cands: skip.add(e["id"])
     with ThreadPoolExecutor(6 if (os.cpu_count() or 4) >= 8 else 3) as ex: dl = list(ex.map(lambda e: _deep(e["id"]), cands))
     for e, d in zip(cands, dl):  # primary title from the watch page; search title only if that one is missing
         if d and e.get("title") and not d.get("title"): d["title"] = e["title"]
     deep = [d for d in dl if d]
-    # if details failed, still show the video using search data (marked)
     allv = deep + [{"id": e["id"], "title": e.get("title"), "channel": e.get("channel") or e.get("uploader"),
                     "description": e.get("description"), "language": e.get("language"), "duration": e.get("duration"),
                     "view_count": e.get("view_count"), "_flat": True} for e, d in zip(cands, dl) if not d]
@@ -346,14 +382,36 @@ def search(topic="", preset="", lang="pl", age=7, cc=False, top=15, min_views=20
     for r, d in zip(res, allv):
         if d.get("_flat"): r["why"].append("(brak szczegółów – ocena tylko z wyników wyszukiwania)")
         if d.get("description"): r["description"] = d["description"]
-    res = [r for r in res if r["views"] >= mv]  # server-side min-views filter
+    res = [r for r in res if r["views"] >= mv]
     pool = [r for r in res if r["days"] <= age + 1.5 and (r["cc"] or not cc)]
-    if not pool: pool = [r for r in res if r["cc"] or not cc]  # age can relax; language cannot
-    res = select_by_lang(pool, lang, top)
+    if not pool and lang != "pl": pool = [r for r in res if r["cc"] or not cc]  # English may ignore age; Polish widens in _attempts
+    res = select_by_lang(pool, lang, deep_n)
     for r in res: r.pop("description", None)
-    out = {"results": res, "found": len(seen), "deep": len(deep), "secs": round(time.time() - t0, 1), "queries": queries, "t": time.time(),
-           "errors": list(dict.fromkeys(ERRORS))[:5]}
-    flog(f"done found={len(seen)} deep={len(deep)} results={len(res)} errors={len(ERRORS)} in {out['secs']}s")
+    return res, set(seen), len(deep)
+
+def search(topic="", preset="", lang="pl", age=7, cc=False, top=15, min_views=20000):
+    lang = "en" if lang == "en" else "pl"
+    queries = build_queries(topic, preset, lang)
+    steps = _attempts(lang, age, min_views)
+    key = json.dumps([queries, lang, steps[0][0], bool(cc), steps[0][1]], ensure_ascii=False)
+    with _lock: c = _load()
+    if key in c and time.time() - c[key]["t"] < TTL and c[key]["r"].get("results"): return {**c[key]["r"], "cached": True}
+    t0 = time.time(); ERRORS.clear(); BOT["hit"] = False; HL["v"] = lang; flog("search", queries, lang, steps[0][0], cc)
+    merged, seen_ids, skip, note, deep_n = {}, set(), set(), "", 0
+    for i, (age_i, mv_i, step_note) in enumerate(steps):
+        if BOT["hit"]: break
+        limit = top if lang != "pl" else (24 if i == 0 else 12)
+        res, ids, n_deep = _pass(queries, lang, age_i, cc, mv_i, limit, skip)
+        seen_ids |= ids; deep_n += n_deep
+        before = len(merged)
+        for r in res: merged.setdefault(r["id"], r)
+        if step_note and len(merged) > before: note = step_note
+        polish = sum(1 for r in merged.values() if meta_lang(r) == "pl")
+        if lang != "pl" or polish >= PL_TARGET: break
+    res = select_by_lang(list(merged.values()), lang, top)
+    out = {"results": res, "found": len(seen_ids), "deep": deep_n, "secs": round(time.time() - t0, 1), "queries": queries,
+           "note": note, "t": time.time(), "errors": list(dict.fromkeys(ERRORS))[:5]}
+    flog(f"done found={len(seen_ids)} deep={deep_n} results={len(res)} note={bool(note)} errors={len(ERRORS)} in {out['secs']}s")
     if not res: return {**out, "cached": False}  # never cache empty results
     with _lock:
         c = {k: v for k, v in _load().items() if time.time() - v["t"] < TTL}; c[key] = {"t": time.time(), "r": out}

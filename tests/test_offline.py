@@ -1056,6 +1056,39 @@ def test_finder_language_filter():
     print(f"  queries ok, locale {url.split('?')[1].split('&')[-2:]}")
 
 
+def test_polish_locale_does_not_truncate_views():
+    """youtube:lang=pl makes yt-dlp read '40 756' as 40, so a 20k filter keeps nothing."""
+    cmd = finder._flat_cmd("śmieszne", 7, 2, False, 30, "pl")
+    blob = " ".join(cmd)
+    print(f"  flat cmd {blob[:140]}")
+    assert "youtube:lang" not in blob
+    assert "hl=pl" in blob and "gl=PL" in blob
+    assert "youtube:lang" not in " ".join(finder._flat_cmd("funny", 7, 2, False, 30, "en"))
+    steps = finder._attempts("pl", 7, 20000)
+    assert steps[0] == (7, 20000, "")
+    assert steps[1][0] == 30 and steps[1][1] == 20000 and "30 dni" in steps[1][2]
+    assert steps[2][0] == 365 and steps[2][1] == 20000
+    assert any(a == 365 and v == 5000 and note for a, v, note in steps)
+    assert steps[-1][1] == 0 and steps[-1][2]
+    assert finder._attempts("en", 7, 20000) == [(7, 20000, "")]
+    # Search snippets in Polish can be translations. Only the watch-page title is trusted,
+    # and a confident English title is not opened ahead of a Polish one.
+    entries = [
+        {"id": "en", "title": "The funniest videos you have ever seen", "view_count": 90000000, "duration": 1800},
+        {"id": "pl", "title": "Śmieszne skecze kabaretu, które musisz zobaczyć", "view_count": 30000, "duration": 1800},
+        {"id": "unk", "title": "Humor compilation", "view_count": 25000, "duration": 1800},
+    ]
+    ids = [e["id"] for e in finder._candidates(entries, "pl", 5)]
+    print(f"  deep order {ids}")
+    assert ids == ["pl", "unk"]
+    watched = [
+        {"title": "Try Not To Laugh Challenge best fails you have ever seen", "score": 99, "language": "", "description": "", "channel": "X"},
+        {"title": "Kabaret Neo-Nówka — śmieszne skecze, których nie znacie", "score": 40, "language": "", "description": "", "channel": "Kabaret"},
+    ]
+    kept = finder.select_by_lang(watched, "pl", 8)
+    assert [r["title"] for r in kept] == [watched[1]["title"]]
+
+
 def test_finder_search_drops_other_language():
     """search() wires locale, Polish queries, and the filter. Fake yt-dlp metadata, no network."""
     import threading, time
@@ -1098,17 +1131,16 @@ def test_finder_search_drops_other_language():
         assert "description" not in got["results"][0]
         assert got["queries"] == ["humor", "śmieszne", "kabaret", "stand-up po polsku"]
         joined = "\n".join(" ".join(c) for c in calls)
-        assert "youtube:lang=pl" in joined and "hl=pl" in joined and "gl=PL" in joined
-        for c in calls:
-            if "watch?v=" in " ".join(c):
-                assert "youtube:lang" not in " ".join(c)
+        assert "youtube:lang" not in joined  # lang=pl truncates grouped view counts
+        assert "hl=pl" in joined and "gl=PL" in joined
         calls.clear()
         got_en = finder.search("humor", preset="podcasty", lang="en", age=7, min_views=20000)
         en_titles = [r["title"] for r in got_en["results"]]
         print(f"  en search {en_titles}")
         assert en_title in en_titles and pl_title not in en_titles
         assert "funny" in got_en["queries"] and "śmieszne" not in got_en["queries"]
-        assert any("youtube:lang=en" in " ".join(c) and "gl=US" in " ".join(c) for c in calls)
+        en_joined = "\n".join(" ".join(c) for c in calls)
+        assert "hl=en" in en_joined and "gl=US" in en_joined and "youtube:lang" not in en_joined
     finally:
         finder.CACHE_F, finder.LOG_F, finder.ytdlp, finder.HL["v"] = old_cache, old_log, old_yt, old_hl
 
