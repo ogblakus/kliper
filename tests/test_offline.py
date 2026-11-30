@@ -1010,6 +1010,109 @@ console.log('  finder', done.label, '|', run.label, '|', err.label);
         raise SystemExit(r.returncode)
 
 
+def test_finder_language_filter():
+    """Polish titles stay for lang=pl, English titles are dropped, and the reverse. No network."""
+    pl_title = "Śmieszne momenty z kabaretu, które musisz zobaczyć"
+    en_title = "The funniest comedy moments you have ever seen"
+    rows = [
+        {"title": pl_title, "description": "Najlepsze skecze i żarty.", "channel": "Kabaret TV", "language": "", "score": 50},
+        {"title": en_title, "description": "Watch this hilarious compilation and subscribe for more.", "channel": "Funny Clips", "language": "", "score": 99},
+        {"title": "Humor compilation", "description": "", "channel": "Clips", "language": "", "score": 70},
+        {"title": "Humor", "description": "The best jokes you have ever seen in this show.", "channel": "Daily Clips", "language": "", "score": 80},
+        {"title": "Show 12", "description": "", "channel": "Kabaret Polski", "language": "", "score": 40},
+    ]
+    pl = finder.select_by_lang(rows, "pl", limit=15)
+    pl_titles = [r["title"] for r in pl]
+    print(f"  pl -> {pl_titles}")
+    assert pl_titles[0] == pl_title
+    assert pl_titles[1] == "Show 12"  # channel name is Polish; ranks with the matches
+    assert "Humor compilation" in pl_titles and pl_titles[-1] == "Humor compilation"  # unknown, after matches, despite a higher score
+    assert en_title not in pl_titles and "Humor" not in pl_titles[0:2]
+    assert all(t != "Humor" for t in pl_titles)  # English description, no Polish signal
+    assert [r["title"] for r in finder.select_by_lang(rows, "pl", limit=2)] == [pl_title, "Show 12"]
+    en = finder.select_by_lang(rows, "en", limit=15)
+    en_titles = [r["title"] for r in en]
+    print(f"  en -> {en_titles}")
+    assert en_titles[0] == en_title
+    assert pl_title not in en_titles and "Show 12" not in en_titles
+    assert "Humor" in en_titles  # same neutral title, English description
+    # yt-dlp language wins over the title text, including when the code is regional.
+    forced = [{"title": pl_title, "description": "", "channel": "", "language": "en-US", "score": 10}]
+    assert finder.select_by_lang(forced, "pl", 5) == []
+    assert finder.select_by_lang(forced, "en", 5)[0]["title"] == pl_title
+    missing = [{"title": en_title, "description": "", "channel": "Clips", "score": 10}]
+    assert finder.meta_lang(missing[0]) == "en"
+    assert finder.select_by_lang(missing, "pl", 5) == []
+    # topic "humor" is expanded in the target language; an empty topic still uses the preset list
+    assert finder.build_queries("humor", "podcasty", "pl") == ["humor", "śmieszne", "kabaret", "stand-up po polsku"]
+    assert finder.build_queries("Humor", "podcasty", "en") == ["humor", "funny", "comedy", "stand-up comedy"]
+    assert "śmieszne" not in finder.build_queries("humor", "", "en")
+    assert finder.build_queries("", "podcasty", "pl")[0] == "podcast wywiad"
+    assert finder.build_queries("Mentzen wywiad", "", "pl")[1] == "Mentzen wywiad po polsku"
+    url = finder._results_url("humor", 7, 2, False, "pl")
+    assert "hl=pl" in url and "gl=PL" in url
+    url_en = finder._results_url("funny", 7, 2, False, "en")
+    assert "hl=en" in url_en and "gl=US" in url_en
+    print(f"  queries ok, locale {url.split('?')[1].split('&')[-2:]}")
+
+
+def test_finder_search_drops_other_language():
+    """search() wires locale, Polish queries, and the filter. Fake yt-dlp metadata, no network."""
+    import threading, time
+    d = Path(tempfile.mkdtemp())
+    old_cache, old_log, old_yt, old_hl = finder.CACHE_F, finder.LOG_F, finder.ytdlp, finder.HL["v"]
+    pl_title = "Śmieszne momenty z kabaretu które musisz zobaczyć"
+    en_title = "The funniest comedy moments you have ever seen"
+    flat = [
+        {"id": "plvid", "title": pl_title, "channel": "Kabaret TV", "duration": 1800, "view_count": 50000},
+        {"id": "envid", "title": en_title, "channel": "Funny Clips", "duration": 1800, "view_count": 90000},
+    ]
+    now = time.time()
+    deep = {
+        "plvid": {"id": "plvid", "title": pl_title, "channel": "Kabaret TV", "description": "Najlepsze żarty i skecze.",
+                  "duration": 1800, "view_count": 50000, "like_count": 2000, "comment_count": 80,
+                  "channel_follower_count": 20000, "timestamp": now - 86400, "language": None},
+        "envid": {"id": "envid", "title": en_title, "channel": "Funny Clips",
+                  "description": "Watch this and subscribe for more from the channel.",
+                  "duration": 1800, "view_count": 90000, "like_count": 4000, "comment_count": 200,
+                  "channel_follower_count": 100000, "timestamp": now - 86400, "language": None},
+    }
+    calls, lock = [], threading.Lock()
+
+    def fake(args, timeout):
+        with lock:
+            calls.append(list(args))
+        blob = " ".join(args)
+        if "watch?v=" in blob:
+            vid = blob.split("watch?v=")[-1].split("&")[0].split()[0]
+            return 0, json.dumps(deep[vid]), ""
+        return 0, json.dumps({"entries": flat}), ""
+
+    try:
+        finder.CACHE_F, finder.LOG_F, finder.ytdlp = d / "cache.json", d / "finder.log", fake
+        got = finder.search("humor", preset="podcasty", lang="pl", age=7, min_views=20000)
+        titles = [r["title"] for r in got["results"]]
+        print(f"  pl search {titles} queries={got['queries']}")
+        assert titles and titles[0] == pl_title
+        assert en_title not in titles
+        assert "description" not in got["results"][0]
+        assert got["queries"] == ["humor", "śmieszne", "kabaret", "stand-up po polsku"]
+        joined = "\n".join(" ".join(c) for c in calls)
+        assert "youtube:lang=pl" in joined and "hl=pl" in joined and "gl=PL" in joined
+        for c in calls:
+            if "watch?v=" in " ".join(c):
+                assert "youtube:lang" not in " ".join(c)
+        calls.clear()
+        got_en = finder.search("humor", preset="podcasty", lang="en", age=7, min_views=20000)
+        en_titles = [r["title"] for r in got_en["results"]]
+        print(f"  en search {en_titles}")
+        assert en_title in en_titles and pl_title not in en_titles
+        assert "funny" in got_en["queries"] and "śmieszne" not in got_en["queries"]
+        assert any("youtube:lang=en" in " ".join(c) and "gl=US" in " ".join(c) for c in calls)
+    finally:
+        finder.CACHE_F, finder.LOG_F, finder.ytdlp, finder.HL["v"] = old_cache, old_log, old_yt, old_hl
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in tests:
